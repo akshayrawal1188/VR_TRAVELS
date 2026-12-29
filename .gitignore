@@ -1,0 +1,44 @@
+# Environment & secrets
+backend/.env
+backend/*.zip
+backend/storage/secrets/*.json
+backend/storage/secrets/*.php
+!backend/storage/secrets/.gitkeep
+*.pem
+*.key
+*.p8
+*.p12
+*.mobileprovision
+*.cer
+
+# Private runtime storage
+backend/storage/uploads/bills/*
+!backend/storage/uploads/bills/.gitkeep
+backend/storage/uploads/photos/*
+!backend/storage/uploads/photos/.gitkeep
+backend/storage/receipts/*
+!backend/storage/receipts/.gitkeep
+backend/storage/logs/*
+!backend/storage/logs/.gitkeep
+
+# Composer
+backend/vendor/
+
+# Flutter / Dart
+mobile/.dart_tool/
+mobile/.packages
+mobile/build/
+mobile/.flutter-plugins
+mobile/.flutter-plugins-dependencies
+mobile/ios/Pods/
+mobile/ios/.symlinks/
+mobile/android/key.properties
+mobile/android/*.jks
+mobile/android/app/google-services.json
+mobile/ios/Runner/GoogleService-Info.plist
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,24 @@
+{
+  "name": "vr-travels/api",
+  "description": "VR Travels PHP 8.2 REST API for college bus transportation management",
+  "type": "project",
+  "require": {
+    "php": ">=8.1",
+    "ext-pdo": "*",
+    "ext-curl": "*",
+    "ext-json": "*",
+    "ext-openssl": "*",
+    "ext-fileinfo": "*",
+    "ext-mbstring": "*",
+    "dompdf/dompdf": "^2.0 || ^3.0"
+  },
+  "autoload": {
+    "psr-4": {
+      "VRTravels\\": "src/"
+    }
+  },
+  "config": {
+    "optimize-autoloader": true,
+    "sort-packages": true
+  }
+}

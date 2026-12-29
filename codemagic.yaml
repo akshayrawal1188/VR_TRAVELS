@@ -1,0 +1,128 @@
+workflows:
+  ios-testflight:
+    name: VR Travels iOS (TestFlight)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    working_directory: mobile
+
+    integrations:
+      app_store_connect: "code magic"
+
+    environment:
+      groups:
+        # Environment variables: Create in Codemagic -> Team/App settings -> Environment variables
+        #   API_BASE_URL                      (REQUIRED: live HTTPS backend, e.g. https://api.vrtravels.in/api/v1)
+        #   GOOGLE_SERVICE_INFO_PLIST_BASE64  (base64 of mobile/ios/Runner/GoogleService-Info.plist, marked Secure)
+        #   APP_STORE_CONNECT_APP_ID          (OPTIONAL: numeric Apple App ID from App Store Connect -> App Information)
+        - vr_travels_ios
+      ios_signing:
+        provisioning_profiles:
+          - vr_travels_appstore
+        certificates:
+          - Codemagic
+      vars:
+        BUNDLE_ID: "com.vrtravels.app"
+        XCODE_WORKSPACE: "ios/Runner.xcworkspace"
+        XCODE_SCHEME: "Runner"
+      flutter: stable
+      xcode: latest
+      cocoapods: default
+
+    # Trigger manually in Codemagic UI, or push a release tag like v1.0.0
+    triggering:
+      events:
+        - tag
+      tag_patterns:
+        - pattern: "v*"
+          include: true
+
+    scripts:
+      - name: Validate production API_BASE_URL
+        script: |
+          if [ -z "${API_BASE_URL:-}" ]; then
+            echo "ERROR: API_BASE_URL is not set. Add it to the 'vr_travels_ios' Codemagic env group (e.g. https://your-domain.com/api/v1)."
+            exit 1
+          fi
+          case "$API_BASE_URL" in
+            https://localhost*|https://127.0.0.1*|http://localhost*|http://127.0.0.1*|http://10.0.2.2*)
+              echo "ERROR: API_BASE_URL ($API_BASE_URL) points to localhost/emulator. TestFlight iOS builds require a live HTTPS server URL."
+              exit 1
+              ;;
+            http://*)
+              echo "ERROR: API_BASE_URL ($API_BASE_URL) must use HTTPS for TestFlight / App Store compliance."
+              exit 1
+              ;;
+          esac
+          echo "Using API_BASE_URL=$API_BASE_URL"
+
+      - name: Restore Firebase GoogleService-Info.plist (if configured)
+        script: |
+          if [ -n "${GOOGLE_SERVICE_INFO_PLIST_BASE64:-}" ]; then
+            echo "$GOOGLE_SERVICE_INFO_PLIST_BASE64" | tr -d '\r\n' | base64 --decode > ios/Runner/GoogleService-Info.plist
+            plutil -lint ios/Runner/GoogleService-Info.plist
+            echo "Restored ios/Runner/GoogleService-Info.plist (will be bundled into Runner.app)."
+          elif [ -f "ios/Runner/GoogleService-Info.plist" ]; then
+            plutil -lint ios/Runner/GoogleService-Info.plist
+            echo "Found committed ios/Runner/GoogleService-Info.plist."
+          else
+            echo "WARNING: GoogleService-Info.plist not found and GOOGLE_SERVICE_INFO_PLIST_BASE64 is empty."
+            echo "Build will succeed, but Firebase push notifications on iOS will stay disabled until added."
+          fi
+
+      - name: Install Flutter packages
+        script: |
+          flutter pub get
+
+      - name: Install CocoaPods (if Podfile exists)
+        script: |
+          if [ -f "ios/Podfile" ]; then
+            cd ios && pod install
+          else
+            echo "No ios/Podfile present — using Swift Package Manager."
+          fi
+
+      - name: Run static analysis and tests
+        script: |
+          flutter analyze
+          flutter test
+
+      - name: Resolve TestFlight build number
+        script: |
+          NEW_BUILD_NUMBER="${BUILD_NUMBER:-${PROJECT_BUILD_NUMBER:-1}}"
+          if [ -n "${APP_STORE_CONNECT_APP_ID:-}" ]; then
+            LATEST="$(app-store-connect get-latest-testflight-build-number "$APP_STORE_CONNECT_APP_ID" 2>/dev/null || true)"
+            if [ -n "$LATEST" ] && [ "$LATEST" -ge 0 ] 2>/dev/null; then
+              NEW_BUILD_NUMBER=$((LATEST + 1))
+            fi
+          fi
+          echo "NEW_BUILD_NUMBER=$NEW_BUILD_NUMBER" >> "$CM_ENV"
+          echo "Using build number: $NEW_BUILD_NUMBER"
+
+      - name: Build iOS IPA for TestFlight
+        script: |
+          set -e
+          flutter build ios --config-only --release --no-codesign \
+            --build-number="$NEW_BUILD_NUMBER" \
+            --dart-define="API_BASE_URL=$API_BASE_URL"
+          xcode-project use-profiles \
+            --project ios/Runner.xcodeproj \
+            --archive-method app-store \
+            --code-signing-setup-verbose-logging
+          xcode-project build-ipa \
+            --workspace "$XCODE_WORKSPACE" \
+            --scheme "$XCODE_SCHEME" \
+            --export-options-plist="$HOME/export_options.plist"
+
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+      - flutter_drive.log
+
+    publishing:
+      app_store_connect:
+        auth: integration
+        submit_to_testflight: true
+        submit_to_app_store: false
+        # Optional: auto-distribute to a TestFlight group after Apple processing
+        # beta_groups:
+        #   - "Internal Testers"
