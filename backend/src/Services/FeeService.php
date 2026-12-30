@@ -137,6 +137,7 @@ final class FeeService
             $d['paid_amount'] = (float) $d['paid_amount'];
             $d['net_due_amount'] = (float) $d['net_due_amount'];
             $d['pending_amount'] = (float) $d['pending_amount'];
+            $d['academic_year'] = Currency::financialYear((string) $d['billing_month']);
             $totalBilled += $d['net_due_amount'];
             $totalAdditions += $d['additions_amount'];
             $totalDeductions += $d['deductions_amount'];
@@ -150,6 +151,8 @@ final class FeeService
         $totalRefunds = 0.0;
         foreach ($payments as &$p) {
             $p['amount'] = (float) $p['amount'];
+            $ayRef = !empty($p['billing_month']) ? (string) $p['billing_month'] : (string) $p['payment_date'];
+            $p['academic_year'] = Currency::financialYear($ayRef);
             if ($p['status'] === 'POSTED') {
                 if ($p['entry_kind'] === 'PAYMENT') {
                     $totalPaid += $p['amount'];

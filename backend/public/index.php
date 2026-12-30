@@ -1,7 +1,10 @@
 <?php
 declare(strict_types=1);
 
-require_once dirname(__DIR__) . '/src/bootstrap.php';
+$bootstrap = is_file(__DIR__ . '/backend/src/bootstrap.php')
+    ? __DIR__ . '/backend/src/bootstrap.php'
+    : dirname(__DIR__) . '/src/bootstrap.php';
+require_once $bootstrap;
 
 use VRTravels\Config\Env;
 use VRTravels\Controllers\Admin\AccountingController;
@@ -12,6 +15,7 @@ use VRTravels\Controllers\Admin\DashboardController;
 use VRTravels\Controllers\Admin\ExpenseController;
 use VRTravels\Controllers\Admin\FeeController;
 use VRTravels\Controllers\Admin\FleetController;
+use VRTravels\Controllers\Admin\OtherIncomeController;
 use VRTravels\Controllers\Admin\ReminderController;
 use VRTravels\Controllers\Admin\StudentController;
 use VRTravels\Controllers\AuthController;
@@ -70,6 +74,7 @@ try {
     $adminFleet = new FleetController();
     $adminStudents = new StudentController();
     $adminFees = new FeeController();
+    $adminOtherIncome = new OtherIncomeController();
     $adminExpenses = new ExpenseController();
     $adminAccounting = new AccountingController();
     $adminReminders = new ReminderController();
@@ -122,17 +127,21 @@ try {
     $router->delete('/api/v1/admin/routes/{id}', [$adminFleet, 'deleteRoute'], $adminOnly);
     $router->get('/api/v1/admin/routes/{id}/available-stops', [$adminFleet, 'availableStops'], $adminOnly);
     $router->post('/api/v1/admin/routes/{id}/stops', [$adminFleet, 'createStop'], $adminOnly);
+    $router->put('/api/v1/admin/routes/{id}/stops/reorder', [$adminFleet, 'reorderStops'], $adminOnly);
     $router->post('/api/v1/admin/routes/{id}/stops/bulk', [$adminFleet, 'addStopsFromForm'], $adminOnly);
     $router->patch('/api/v1/admin/stops/{id}', [$adminFleet, 'updateStop'], $adminOnly);
     $router->delete('/api/v1/admin/stops/{id}', [$adminFleet, 'deleteStop'], $adminOnly);
+    $router->post('/api/v1/admin/stops/{id}/reassign-delete', [$adminFleet, 'reassignAndDeleteStop'], $adminOnly);
     $router->post('/api/v1/admin/trips', [$adminFleet, 'createTrip'], $adminOnly);
     $router->patch('/api/v1/admin/trips/{id}', [$adminFleet, 'updateTrip'], $adminOnly);
+    $router->delete('/api/v1/admin/trips/{id}', [$adminFleet, 'deleteTrip'], $adminOnly);
     $router->put('/api/v1/admin/trips/{id}/stop-times', [$adminFleet, 'updateTripStopTimes'], $adminOnly);
     $router->put('/api/v1/admin/students/{id}/assignment', [$adminFleet, 'assignStudent'], $adminOnly);
 
     // Admin Students (Approved only)
     $router->get('/api/v1/admin/students', [$adminStudents, 'list'], $adminOnly);
     $router->patch('/api/v1/admin/students/{id}', [$adminStudents, 'update'], $adminOnly);
+    $router->delete('/api/v1/admin/students/{id}', [$adminStudents, 'delete'], $adminOnly);
     $router->post('/api/v1/admin/students/{id}/reset-password', [$adminStudents, 'resetPassword'], $adminOnly);
 
     // Admin Fees & Receipts
@@ -143,6 +152,11 @@ try {
     $router->post('/api/v1/admin/fees/adjustments', [$adminFees, 'createAdjustment'], $adminOnly);
     $router->get('/api/v1/admin/fees/students/{id}', [$adminFees, 'studentFees'], $adminOnly);
     $router->get('/api/v1/admin/fees/receipts/{paymentId}/pdf', [$adminFees, 'receiptPdf'], $adminOnly);
+
+    // Admin Other Income (extra / private trips)
+    $router->get('/api/v1/admin/other-income', [$adminOtherIncome, 'list'], $adminOnly);
+    $router->post('/api/v1/admin/other-income', [$adminOtherIncome, 'create'], $adminOnly);
+    $router->post('/api/v1/admin/other-income/{id}/void', [$adminOtherIncome, 'void'], $adminOnly);
 
     // Admin Expenses
     $router->get('/api/v1/admin/expense-categories', [$adminExpenses, 'categories'], $adminOnly);

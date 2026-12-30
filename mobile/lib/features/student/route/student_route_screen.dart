@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/l10n/app_l10n.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/common_widgets.dart';
@@ -22,6 +23,7 @@ class StudentRouteScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final async = ref.watch(studentRouteProvider);
+    final l10n = AppL10n(ref.watch(appLanguageProvider));
 
     return async.when(
       loading: () => const Center(child: CircularProgressIndicator()),
@@ -35,12 +37,12 @@ class StudentRouteScreen extends ConsumerWidget {
             onRefresh: () async => ref.invalidate(studentRouteProvider),
             child: ListView(
               physics: const AlwaysScrollableScrollPhysics(),
-              children: const [
-                SizedBox(height: 120),
+              children: [
+                const SizedBox(height: 120),
                 EmptyState(
                   icon: Icons.alt_route,
-                  title: 'No bus trip assigned yet',
-                  message: 'Please contact VR Travels Admin to assign your trip and pickup stop.',
+                  title: l10n.tr('no_trip_assigned'),
+                  message: l10n.tr('no_trip_assigned_msg'),
                 ),
               ],
             ),
@@ -53,7 +55,7 @@ class StudentRouteScreen extends ConsumerWidget {
             padding: const EdgeInsets.all(14),
             itemCount: trips.length,
             separatorBuilder: (_, _) => const SizedBox(height: 16),
-            itemBuilder: (context, idx) => _TripCard(trip: trips[idx]),
+            itemBuilder: (context, idx) => _TripCard(trip: trips[idx], l10n: l10n),
           ),
         );
       },
@@ -63,7 +65,8 @@ class StudentRouteScreen extends ConsumerWidget {
 
 class _TripCard extends StatelessWidget {
   final Map<String, dynamic> trip;
-  const _TripCard({required this.trip});
+  final AppL10n l10n;
+  const _TripCard({required this.trip, required this.l10n});
 
   @override
   Widget build(BuildContext context) {
@@ -150,9 +153,11 @@ class _TripCard extends StatelessWidget {
                     size: 16,
                   ),
                   const SizedBox(width: 6),
-                  Text(
-                    'Departs ${Formatters.time12h(trip['departure_time']?.toString())}  →  Arrives ${Formatters.time12h(trip['arrival_time']?.toString())}',
-                    style: const TextStyle(color: Colors.white, fontSize: 13),
+                  Expanded(
+                    child: Text(
+                      '${l10n.tr('departs')} ${Formatters.time12h(trip['departure_time']?.toString())}  →  ${l10n.tr('arrives')} ${Formatters.time12h(trip['arrival_time']?.toString())}',
+                      style: const TextStyle(color: Colors.white, fontSize: 13),
+                    ),
                   ),
                 ],
               ),
@@ -176,9 +181,9 @@ class _TripCard extends StatelessWidget {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Text(
-                              'YOUR PICK UP (STOP)',
-                              style: TextStyle(
+                            Text(
+                              l10n.tr('your_pickup_stop'),
+                              style: const TextStyle(
                                 color: AppColors.cream,
                                 fontSize: 10,
                                 fontWeight: FontWeight.w700,
@@ -208,9 +213,9 @@ class _TripCard extends StatelessWidget {
                               fontSize: 13,
                             ),
                           ),
-                          const Text(
-                            'Pickup ETA',
-                            style: TextStyle(
+                          Text(
+                            l10n.tr('pickup_eta'),
+                            style: const TextStyle(
                               color: Colors.white70,
                               fontSize: 10,
                             ),
@@ -233,13 +238,13 @@ class _TripCard extends StatelessWidget {
               child: Icon(Icons.person_pin, color: AppColors.primary),
             ),
             title: Text(
-              trip['driver_name']?.toString() ?? 'Driver details pending',
+              trip['driver_name']?.toString() ?? l10n.tr('driver_pending'),
               style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
             ),
             subtitle: Text(
               driverPhone.isNotEmpty
-                  ? 'Bus Driver · $driverPhone'
-                  : 'Phone not updated yet',
+                  ? '${l10n.tr('bus_driver')} · $driverPhone'
+                  : l10n.tr('phone_not_updated'),
               style: const TextStyle(fontSize: 12.5),
             ),
             trailing: driverPhone.isNotEmpty
@@ -249,7 +254,7 @@ class _TripCard extends StatelessWidget {
                       backgroundColor: AppColors.success,
                     ),
                     icon: const Icon(Icons.call, color: Colors.white),
-                    tooltip: 'Call Driver',
+                    tooltip: l10n.tr('call_driver'),
                   )
                 : null,
           ),
@@ -263,7 +268,7 @@ class _TripCard extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  'All Route Stops (${stops.length})',
+                  '${l10n.tr('all_route_stops')} (${stops.length})',
                   style: const TextStyle(
                     fontSize: 15,
                     fontWeight: FontWeight.w700,
@@ -276,6 +281,7 @@ class _TripCard extends StatelessWidget {
                     stop: stops[i],
                     isFirst: i == 0,
                     isLast: i == stops.length - 1,
+                    l10n: l10n,
                   ),
               ],
             ),
@@ -290,11 +296,13 @@ class _StopTimelineTile extends StatelessWidget {
   final Map<String, dynamic> stop;
   final bool isFirst;
   final bool isLast;
+  final AppL10n l10n;
 
   const _StopTimelineTile({
     required this.stop,
     required this.isFirst,
     required this.isLast,
+    required this.l10n,
   });
 
   @override
@@ -364,9 +372,9 @@ class _StopTimelineTile extends StatelessWidget {
                           ),
                         ),
                         if (mine)
-                          const Text(
-                            'Your assigned boarding stop',
-                            style: TextStyle(
+                          Text(
+                            l10n.tr('your_boarding_stop'),
+                            style: const TextStyle(
                               fontSize: 11,
                               color: AppColors.warning,
                               fontWeight: FontWeight.w700,
@@ -388,7 +396,7 @@ class _StopTimelineTile extends StatelessWidget {
                       ),
                       if (stop['drop_eta_time'] != null)
                         Text(
-                          'Drop ${Formatters.time12h(stop['drop_eta_time']?.toString())}',
+                          '${l10n.tr('drop')} ${Formatters.time12h(stop['drop_eta_time']?.toString())}',
                           style: const TextStyle(
                             fontSize: 10.5,
                             color: AppColors.textSecondary,

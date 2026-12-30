@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import '../../core/l10n/app_l10n.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/common_widgets.dart';
 import 'auth_provider.dart';
@@ -38,7 +39,8 @@ class _ChangePasswordScreenState extends ConsumerState<ChangePasswordScreen> {
       });
       await ref.read(authProvider.notifier).markPasswordChanged();
       if (!mounted) return;
-      showAppSnack(context, 'Password updated successfully');
+      final l10n = AppL10n(ref.read(appLanguageProvider));
+      showAppSnack(context, l10n.tr('password_updated'));
       final user = ref.read(authProvider).user;
       context.go(user?.isAdmin == true ? '/admin' : '/student');
     } catch (e) {
@@ -51,8 +53,9 @@ class _ChangePasswordScreenState extends ConsumerState<ChangePasswordScreen> {
   @override
   Widget build(BuildContext context) {
     final forced = ref.watch(authProvider).user?.mustChangePassword ?? false;
+    final l10n = AppL10n(ref.watch(appLanguageProvider));
     return Scaffold(
-      appBar: AppBar(title: const Text('Change Password')),
+      appBar: AppBar(title: Text(l10n.tr('change_password'))),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(20),
         child: Card(
@@ -71,9 +74,9 @@ class _ChangePasswordScreenState extends ConsumerState<ChangePasswordScreen> {
                         color: AppColors.warningBg,
                         borderRadius: BorderRadius.circular(10),
                       ),
-                      child: const Text(
-                        'For security, please change your temporary password before continuing.',
-                        style: TextStyle(
+                      child: Text(
+                        l10n.tr('forced_pwd_notice'),
+                        style: const TextStyle(
                           color: AppColors.warning,
                           fontSize: 13,
                           fontWeight: FontWeight.w600,
@@ -83,26 +86,26 @@ class _ChangePasswordScreenState extends ConsumerState<ChangePasswordScreen> {
                   TextFormField(
                     controller: _currentCtrl,
                     obscureText: true,
-                    decoration: const InputDecoration(labelText: 'Current Password'),
+                    decoration: InputDecoration(labelText: l10n.tr('current_password')),
                     validator: (v) =>
-                        (v == null || v.isEmpty) ? 'Required' : null,
+                        (v == null || v.isEmpty) ? l10n.tr('required_field') : null,
                   ),
                   const SizedBox(height: 14),
                   TextFormField(
                     controller: _newCtrl,
                     obscureText: true,
-                    decoration: const InputDecoration(labelText: 'New Password (min 6 chars)'),
+                    decoration: InputDecoration(labelText: l10n.tr('new_password_min')),
                     validator: (v) => (v == null || v.length < 6)
-                        ? 'At least 6 characters'
+                        ? l10n.tr('min_6_chars')
                         : null,
                   ),
                   const SizedBox(height: 14),
                   TextFormField(
                     controller: _confirmCtrl,
                     obscureText: true,
-                    decoration: const InputDecoration(labelText: 'Confirm New Password'),
+                    decoration: InputDecoration(labelText: l10n.tr('confirm_new_password')),
                     validator: (v) => v != _newCtrl.text
-                        ? 'Passwords do not match'
+                        ? l10n.tr('passwords_no_match')
                         : null,
                   ),
                   const SizedBox(height: 20),
@@ -110,7 +113,7 @@ class _ChangePasswordScreenState extends ConsumerState<ChangePasswordScreen> {
                     onPressed: _saving ? null : _submit,
                     child: _saving
                         ? const CircularProgressIndicator(color: Colors.white)
-                        : const Text('Update Password'),
+                        : Text(l10n.tr('update_password')),
                   ),
                 ],
               ),

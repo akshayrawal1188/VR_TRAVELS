@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/l10n/app_l10n.dart';
 import '../../../core/models/models.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/file_downloader.dart';
@@ -22,6 +23,7 @@ class StudentFeesScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final async = ref.watch(studentFeesProvider);
+    final l10n = AppL10n(ref.watch(appLanguageProvider));
 
     return async.when(
       loading: () => const Center(child: CircularProgressIndicator()),
@@ -90,7 +92,7 @@ class StudentFeesScreen extends ConsumerWidget {
                           children: [
                             Expanded(
                               child: KpiCard(
-                                title: 'Pending Balance',
+                                title: l10n.tr('pending_balance'),
                                 value: Formatters.money(
                                   pending,
                                   decimals: false,
@@ -100,19 +102,19 @@ class StudentFeesScreen extends ConsumerWidget {
                                     ? AppColors.danger
                                     : AppColors.success,
                                 subtitle: nextDue != null
-                                    ? 'Due ${Formatters.date(nextDue)}'
-                                    : 'All clear!',
+                                    ? '${l10n.tr('due_date')}: ${Formatters.date(nextDue)}'
+                                    : l10n.tr('all_clear'),
                               ),
                             ),
                             const SizedBox(width: 10),
                             Expanded(
                               child: KpiCard(
-                                title: 'Total Paid',
+                                title: l10n.tr('total_paid'),
                                 value: Formatters.money(paid, decimals: false),
                                 icon: Icons.verified_outlined,
                                 color: AppColors.success,
                                 subtitle:
-                                    'Monthly: ${Formatters.money(monthly, decimals: false)}',
+                                    '${l10n.tr('monthly_label')}: ${Formatters.money(monthly, decimals: false)}',
                               ),
                             ),
                           ],
@@ -124,13 +126,13 @@ class StudentFeesScreen extends ConsumerWidget {
                             borderRadius: BorderRadius.circular(12),
                             border: Border.all(color: AppColors.border),
                           ),
-                          child: const TabBar(
+                          child: TabBar(
                             indicatorColor: AppColors.accent,
                             labelColor: AppColors.primary,
                             unselectedLabelColor: AppColors.textSecondary,
                             tabs: [
-                              Tab(text: 'Payments & Receipts'),
-                              Tab(text: 'Monthly Dues'),
+                              Tab(text: l10n.tr('payments_receipts_tab')),
+                              Tab(text: l10n.tr('monthly_dues_tab')),
                             ],
                           ),
                         ),
@@ -144,12 +146,12 @@ class StudentFeesScreen extends ConsumerWidget {
                   payments.isEmpty
                       ? ListView(
                           physics: const AlwaysScrollableScrollPhysics(),
-                          children: const [
-                            SizedBox(height: 80),
+                          children: [
+                            const SizedBox(height: 80),
                             EmptyState(
                               icon: Icons.receipt_long_outlined,
-                              title: 'No payments recorded yet',
-                              message: 'Once Admin logs your fee payment, your receipt will appear here.',
+                              title: l10n.tr('no_payments_student'),
+                              message: l10n.tr('no_payments_student_msg'),
                             ),
                           ],
                         )
@@ -188,7 +190,7 @@ class StudentFeesScreen extends ConsumerWidget {
                                         const SizedBox(width: 4),
                                         Expanded(
                                           child: Text(
-                                            'Student: ${p.studentName?.isNotEmpty == true ? p.studentName : studentName}${(p.studentCode ?? studentCode).isNotEmpty ? " (${p.studentCode ?? studentCode})" : ""}',
+                                            '${l10n.tr('student_label')}: ${p.studentName?.isNotEmpty == true ? p.studentName : studentName}${(p.studentCode ?? studentCode).isNotEmpty ? " (${p.studentCode ?? studentCode})" : ""}',
                                             style: const TextStyle(
                                               fontSize: 12.5,
                                               fontWeight: FontWeight.w700,
@@ -216,7 +218,7 @@ class StudentFeesScreen extends ConsumerWidget {
                                         ),
                                         const Spacer(),
                                         Text(
-                                          '${p.paymentMode} · ${Formatters.date(p.paymentDate)}',
+                                          '${l10n.paymentModeLabel(p.paymentMode)} · ${Formatters.date(p.paymentDate)}',
                                           style: const TextStyle(
                                             fontSize: 12,
                                             color: AppColors.textSecondary,
@@ -228,7 +230,7 @@ class StudentFeesScreen extends ConsumerWidget {
                                       Padding(
                                         padding: const EdgeInsets.only(top: 4),
                                         child: Text(
-                                          'For: ${Formatters.monthLabel(p.billingMonth)}',
+                                          '${l10n.tr('for_month')}: ${Formatters.monthLabel(p.billingMonth)}',
                                           style: const TextStyle(fontSize: 12),
                                         ),
                                       ),
@@ -237,7 +239,7 @@ class StudentFeesScreen extends ConsumerWidget {
                                       Padding(
                                         padding: const EdgeInsets.only(top: 4),
                                         child: Text(
-                                          'Void reason: ${p.voidReason}',
+                                          '${l10n.tr('void_reason')}: ${p.voidReason}',
                                           style: const TextStyle(
                                             fontSize: 12,
                                             color: AppColors.danger,
@@ -258,7 +260,7 @@ class StudentFeesScreen extends ConsumerWidget {
                                             Icons.picture_as_pdf,
                                             size: 17,
                                           ),
-                                          label: const Text('View Receipt'),
+                                          label: Text(l10n.tr('view_receipt')),
                                         ),
                                         const SizedBox(width: 8),
                                         IconButton.outlined(
@@ -273,7 +275,7 @@ class StudentFeesScreen extends ConsumerWidget {
                                             Icons.share,
                                             size: 18,
                                           ),
-                                          tooltip: 'Share Receipt',
+                                          tooltip: l10n.tr('share_receipt'),
                                         ),
                                       ],
                                     ),
@@ -286,11 +288,11 @@ class StudentFeesScreen extends ConsumerWidget {
                   dues.isEmpty
                       ? ListView(
                           physics: const AlwaysScrollableScrollPhysics(),
-                          children: const [
-                            SizedBox(height: 80),
+                          children: [
+                            const SizedBox(height: 80),
                             EmptyState(
                               icon: Icons.event_note_outlined,
-                              title: 'No monthly dues generated yet',
+                              title: l10n.tr('no_monthly_dues'),
                             ),
                           ],
                         )
@@ -326,14 +328,14 @@ class StudentFeesScreen extends ConsumerWidget {
                                           MainAxisAlignment.spaceBetween,
                                       children: [
                                         Text(
-                                          'Base: ${Formatters.money(d.baseAmount, decimals: false)}',
+                                          '${l10n.tr('base_label')}: ${Formatters.money(d.baseAmount, decimals: false)}',
                                           style: const TextStyle(
                                             fontSize: 12.5,
                                           ),
                                         ),
                                         if (d.additionsAmount > 0)
                                           Text(
-                                            '+${Formatters.money(d.additionsAmount, decimals: false)} fine',
+                                            '+${Formatters.money(d.additionsAmount, decimals: false)}',
                                             style: const TextStyle(
                                               fontSize: 12,
                                               color: AppColors.danger,
@@ -341,7 +343,7 @@ class StudentFeesScreen extends ConsumerWidget {
                                           ),
                                         if (d.deductionsAmount > 0)
                                           Text(
-                                            '-${Formatters.money(d.deductionsAmount, decimals: false)} disc',
+                                            '-${Formatters.money(d.deductionsAmount, decimals: false)}',
                                             style: const TextStyle(
                                               fontSize: 12,
                                               color: AppColors.success,
@@ -355,7 +357,7 @@ class StudentFeesScreen extends ConsumerWidget {
                                           MainAxisAlignment.spaceBetween,
                                       children: [
                                         Text(
-                                          'Paid: ${Formatters.money(d.paidAmount, decimals: false)}',
+                                          '${l10n.tr('paid_label')}: ${Formatters.money(d.paidAmount, decimals: false)}',
                                           style: const TextStyle(
                                             fontSize: 13,
                                             color: AppColors.success,
@@ -363,7 +365,7 @@ class StudentFeesScreen extends ConsumerWidget {
                                           ),
                                         ),
                                         Text(
-                                          'Pending: ${Formatters.money(d.pendingAmount, decimals: false)}',
+                                          '${l10n.tr('pending_label')}: ${Formatters.money(d.pendingAmount, decimals: false)}',
                                           style: TextStyle(
                                             fontSize: 13,
                                             color: d.pendingAmount > 0
@@ -376,7 +378,7 @@ class StudentFeesScreen extends ConsumerWidget {
                                     ),
                                     const SizedBox(height: 4),
                                     Text(
-                                      'Due Date: ${Formatters.date(d.dueDate)}',
+                                      '${l10n.tr('due_date')}: ${Formatters.date(d.dueDate)}',
                                       style: const TextStyle(
                                         fontSize: 11.5,
                                         color: AppColors.textSecondary,

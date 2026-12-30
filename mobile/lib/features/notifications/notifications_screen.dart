@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../core/l10n/app_l10n.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/formatters.dart';
 import '../../core/widgets/common_widgets.dart';
@@ -23,10 +24,11 @@ class NotificationsScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final async = ref.watch(notificationsListProvider);
+    final l10n = AppL10n(ref.watch(appLanguageProvider));
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Notifications'),
+        title: Text(l10n.tr('notifications')),
         actions: [
           TextButton.icon(
             onPressed: () async {
@@ -35,9 +37,9 @@ class NotificationsScreen extends ConsumerWidget {
               ref.invalidate(unreadNotificationsProvider);
             },
             icon: const Icon(Icons.done_all, color: Colors.white, size: 18),
-            label: const Text(
-              'Read all',
-              style: TextStyle(color: Colors.white),
+            label: Text(
+              l10n.tr('read_all'),
+              style: const TextStyle(color: Colors.white),
             ),
           ),
         ],
@@ -50,10 +52,10 @@ class NotificationsScreen extends ConsumerWidget {
         ),
         data: (result) {
           if (result.items.isEmpty) {
-            return const EmptyState(
+            return EmptyState(
               icon: Icons.notifications_none,
-              title: 'No notifications yet',
-              message: 'Fee reminders, receipts, and bus route updates will appear here.',
+              title: l10n.tr('no_notifications_yet'),
+              message: l10n.tr('notifications_empty_msg'),
             );
           }
           return RefreshIndicator(

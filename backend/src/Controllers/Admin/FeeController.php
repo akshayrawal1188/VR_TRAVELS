@@ -36,10 +36,11 @@ final class FeeController
         $limit = max(1, min(200, (int) $request->queryParam('limit', '50')));
         $stmt = Database::connection()->prepare(
             "SELECT p.id, p.receipt_no, p.student_id, s.student_code, s.full_name, s.department,
+                    s.admission_status AS student_status,
                     p.entry_kind, p.amount, p.payment_date, p.payment_mode, p.reference_no,
                     p.remarks, p.status, p.void_reason, fd.billing_month
              FROM fee_payments p
-             INNER JOIN students s ON s.id = p.student_id AND s.admission_status = 'APPROVED'
+             INNER JOIN students s ON s.id = p.student_id
              LEFT JOIN fee_dues fd ON fd.id = p.fee_due_id
              ORDER BY p.payment_date DESC, p.id DESC
              LIMIT ?"

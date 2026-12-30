@@ -73,121 +73,180 @@ final class AdmissionIntakeService
             $routeMeta = $rmStmt->fetch() ?: null;
         }
 
-        // Gather active route stops (scoped strictly to form route when set)
-        if ($formRouteId !== null) {
-            $stopStmt = $pdo->prepare(
-                'SELECT rs.id, rs.route_id, rs.stop_code, rs.form_option_label, rs.display_name, rs.stop_order,
-                        r.route_code, r.route_name
-                 FROM route_stops rs
-                 INNER JOIN routes r ON r.id = rs.route_id
-                 WHERE rs.is_active = 1 AND rs.route_id = ?
-                 ORDER BY rs.stop_order ASC, rs.id ASC'
-            );
-            $stopStmt->execute([$formRouteId]);
-            $stops = $stopStmt->fetchAll();
-        } else {
-            $stops = $pdo->query(
-                'SELECT rs.id, rs.route_id, rs.stop_code, rs.form_option_label, rs.display_name, rs.stop_order,
-                        r.route_code, r.route_name
-                 FROM route_stops rs
-                 INNER JOIN routes r ON r.id = rs.route_id
-                 WHERE rs.is_active = 1 AND r.is_active = 1
-                 ORDER BY r.route_code ASC, rs.stop_order ASC, rs.id ASC'
-            )->fetchAll();
-        }
-
+        // Standalone form options take priority (decoupled from live Fleet Operations)
+        $hasStandaloneStops = false;
         $stopOptions = [];
         $stopRouteIds = [];
-        $seenLabels = [];
-        foreach ($stops as $s) {
-            $label = (string) $s['form_option_label'];
-            $key = $formRouteId !== null ? strtoupper($label) : ($s['route_id'] . '|' . strtoupper($label));
-            if (isset($seenLabels[$key])) {
-                continue;
+        if ($form !== null && !empty($form['stop_options_json'])) {
+            $decodedStops = json_decode((string) $form['stop_options_json'], true);
+            if (is_array($decodedStops) && $decodedStops !== []) {
+                $idx = 1;
+                foreach ($decodedStops as $rawLbl) {
+                    $label = trim(is_array($rawLbl) ? (string) ($rawLbl['label'] ?? '') : (string) $rawLbl);
+                    if ($label === '') {
+                        continue;
+                    }
+                    $code = AdmissionCatalog::extractStopCode($label) ?? chr(64 + (($idx - 1) % 26) + 1);
+                    $stopOptions[] = [
+                        'id'                => null,
+                        'route_id'          => null,
+                        'route_code'        => '',
+                        'route_name'        => '',
+                        'stop_code'         => $code,
+                        'form_option_label' => $label,
+                        'display_name'      => $label,
+                    ];
+                    $idx++;
+                }
+                $hasStandaloneStops = $stopOptions !== [];
             }
-            $seenLabels[$key] = true;
-            $stopRouteIds[(int) $s['route_id']] = true;
-            $stopOptions[] = [
-                'id'                => (int) $s['id'],
-                'route_id'          => (int) $s['route_id'],
-                'route_code'        => (string) $s['route_code'],
-                'route_name'        => (string) $s['route_name'],
-                'stop_code'         => (string) $s['stop_code'],
-                'form_option_label' => $label,
-                'display_name'      => (string) $s['display_name'],
-            ];
         }
-        if ($stopOptions === [] && $formRouteId === null) {
-            foreach (AdmissionCatalog::STOPS as $code => $label) {
+
+        // Legacy fallback: read active route stops when standalone options aren't saved yet
+        if (!$hasStandaloneStops) {
+            if ($formRouteId !== null) {
+                $stopStmt = $pdo->prepare(
+                    'SELECT rs.id, rs.route_id, rs.stop_code, rs.form_option_label, rs.display_name, rs.stop_order,
+                            r.route_code, r.route_name
+                     FROM route_stops rs
+                     INNER JOIN routes r ON r.id = rs.route_id
+                     WHERE rs.is_active = 1 AND rs.route_id = ?
+                     ORDER BY rs.stop_order ASC, rs.id ASC'
+                );
+                $stopStmt->execute([$formRouteId]);
+                $stops = $stopStmt->fetchAll();
+            } else {
+                $stops = $pdo->query(
+                    'SELECT rs.id, rs.route_id, rs.stop_code, rs.form_option_label, rs.display_name, rs.stop_order,
+                            r.route_code, r.route_name
+                     FROM route_stops rs
+                     INNER JOIN routes r ON r.id = rs.route_id
+                     WHERE rs.is_active = 1 AND r.is_active = 1
+                     ORDER BY r.route_code ASC, rs.stop_order ASC, rs.id ASC'
+                )->fetchAll();
+            }
+
+            $seenLabels = [];
+            foreach ($stops as $s) {
+                $label = (string) $s['form_option_label'];
+                $key = $formRouteId !== null ? strtoupper($label) : ($s['route_id'] . '|' . strtoupper($label));
+                if (isset($seenLabels[$key])) {
+                    continue;
+                }
+                $seenLabels[$key] = true;
+                $stopRouteIds[(int) $s['route_id']] = true;
                 $stopOptions[] = [
-                    'id'                => null,
-                    'route_id'          => null,
-                    'route_code'        => '',
-                    'route_name'        => '',
-                    'stop_code'         => $code,
+                    'id'                => (int) $s['id'],
+                    'route_id'          => (int) $s['route_id'],
+                    'route_code'        => (string) $s['route_code'],
+                    'route_name'        => (string) $s['route_name'],
+                    'stop_code'         => (string) $s['stop_code'],
                     'form_option_label' => $label,
-                    'display_name'      => $label,
+                    'display_name'      => (string) $s['display_name'],
                 ];
+            }
+            if ($stopOptions === [] && $formRouteId === null) {
+                foreach (AdmissionCatalog::STOPS as $code => $label) {
+                    $stopOptions[] = [
+                        'id'                => null,
+                        'route_id'          => null,
+                        'route_code'        => '',
+                        'route_name'        => '',
+                        'stop_code'         => $code,
+                        'form_option_label' => $label,
+                        'display_name'      => $label,
+                    ];
+                }
             }
         }
 
-        // Gather active trips (scoped strictly to form route and/or selected trip_ids)
-        $tripSql = 'SELECT t.id, t.route_id, t.trip_number, t.trip_name, t.departure_time, t.arrival_time,
-                           r.route_code, r.route_name
-                    FROM trips t
-                    INNER JOIN routes r ON r.id = t.route_id
-                    WHERE t.is_active = 1 AND r.is_active = 1';
-        $tripParams = [];
-        if ($formRouteId !== null) {
-            $tripSql .= ' AND t.route_id = ?';
-            $tripParams[] = $formRouteId;
-        }
-        if ($allowedTripIds !== []) {
-            $tripSql .= ' AND t.id IN (' . implode(',', array_fill(0, count($allowedTripIds), '?')) . ')';
-            $tripParams = array_merge($tripParams, $allowedTripIds);
-        }
-        $tripSql .= ' ORDER BY r.route_code ASC, t.trip_number ASC, t.id ASC';
-        $tripStmt = $pdo->prepare($tripSql);
-        $tripStmt->execute($tripParams);
-        $trips = $tripStmt->fetchAll();
-
-        $distinctTripRoutes = [];
-        foreach ($trips as $t) {
-            $distinctTripRoutes[(int) $t['route_id']] = true;
-        }
-        $multiRoute = $formRouteId === null && (count($distinctTripRoutes) > 1 || count($stopRouteIds) > 1);
-
+        // Standalone trip options take priority (decoupled from live Fleet Operations)
+        $hasStandaloneTrips = false;
         $tripOptions = [];
-        foreach ($trips as $t) {
-            $tripName = (string) $t['trip_name'];
-            $displayLabel = $multiRoute
-                ? "{$tripName} ({$t['route_code']} — {$t['route_name']})"
-                : $tripName;
-            $tripOptions[] = [
-                'id'             => (int) $t['id'],
-                'route_id'       => (int) $t['route_id'],
-                'route_code'     => (string) $t['route_code'],
-                'route_name'     => (string) $t['route_name'],
-                'trip_number'    => (string) $t['trip_number'],
-                'trip_name'      => $tripName,
-                'display_label'  => $displayLabel,
-                'departure_time' => $t['departure_time'],
-                'arrival_time'   => $t['arrival_time'],
-            ];
+        $multiRoute = false;
+        if ($form !== null && !empty($form['trip_options_json'])) {
+            $decodedTrips = json_decode((string) $form['trip_options_json'], true);
+            if (is_array($decodedTrips) && $decodedTrips !== []) {
+                $idx = 1;
+                foreach ($decodedTrips as $rawTrip) {
+                    $tripName = trim(is_array($rawTrip) ? (string) ($rawTrip['trip_name'] ?? $rawTrip['name'] ?? '') : (string) $rawTrip);
+                    if ($tripName === '') {
+                        continue;
+                    }
+                    $tripOptions[] = [
+                        'id'             => null,
+                        'route_id'       => null,
+                        'route_code'     => '',
+                        'route_name'     => '',
+                        'trip_number'    => (string) $idx,
+                        'trip_name'      => $tripName,
+                        'display_label'  => $tripName,
+                        'departure_time' => null,
+                        'arrival_time'   => null,
+                    ];
+                    $idx++;
+                }
+                $hasStandaloneTrips = $tripOptions !== [];
+            }
         }
-        if ($tripOptions === [] && $formRouteId === null && $allowedTripIds === []) {
-            foreach (AdmissionCatalog::DEFAULT_TRIPS as $num) {
+
+        if (!$hasStandaloneTrips) {
+            $tripSql = 'SELECT t.id, t.route_id, t.trip_number, t.trip_name, t.departure_time, t.arrival_time,
+                               r.route_code, r.route_name
+                        FROM trips t
+                        INNER JOIN routes r ON r.id = t.route_id
+                        WHERE t.is_active = 1 AND r.is_active = 1';
+            $tripParams = [];
+            if ($formRouteId !== null) {
+                $tripSql .= ' AND t.route_id = ?';
+                $tripParams[] = $formRouteId;
+            }
+            if ($allowedTripIds !== []) {
+                $tripSql .= ' AND t.id IN (' . implode(',', array_fill(0, count($allowedTripIds), '?')) . ')';
+                $tripParams = array_merge($tripParams, $allowedTripIds);
+            }
+            $tripSql .= ' ORDER BY r.route_code ASC, t.trip_number ASC, t.id ASC';
+            $tripStmt = $pdo->prepare($tripSql);
+            $tripStmt->execute($tripParams);
+            $trips = $tripStmt->fetchAll();
+
+            $distinctTripRoutes = [];
+            foreach ($trips as $t) {
+                $distinctTripRoutes[(int) $t['route_id']] = true;
+            }
+            $multiRoute = !$hasStandaloneStops && $formRouteId === null && (count($distinctTripRoutes) > 1 || count($stopRouteIds) > 1);
+
+            foreach ($trips as $t) {
+                $tripName = (string) $t['trip_name'];
+                $displayLabel = $multiRoute
+                    ? "{$tripName} ({$t['route_code']} — {$t['route_name']})"
+                    : $tripName;
                 $tripOptions[] = [
-                    'id'             => null,
-                    'route_id'       => null,
-                    'route_code'     => '',
-                    'route_name'     => '',
-                    'trip_number'    => $num,
-                    'trip_name'      => "Trip {$num}",
-                    'display_label'  => "Trip {$num}",
-                    'departure_time' => null,
-                    'arrival_time'   => null,
+                    'id'             => (int) $t['id'],
+                    'route_id'       => (int) $t['route_id'],
+                    'route_code'     => (string) $t['route_code'],
+                    'route_name'     => (string) $t['route_name'],
+                    'trip_number'    => (string) $t['trip_number'],
+                    'trip_name'      => $tripName,
+                    'display_label'  => $displayLabel,
+                    'departure_time' => $t['departure_time'],
+                    'arrival_time'   => $t['arrival_time'],
                 ];
+            }
+            if ($tripOptions === [] && $formRouteId === null && $allowedTripIds === []) {
+                foreach (AdmissionCatalog::DEFAULT_TRIPS as $num) {
+                    $tripOptions[] = [
+                        'id'             => null,
+                        'route_id'       => null,
+                        'route_code'     => '',
+                        'route_name'     => '',
+                        'trip_number'    => $num,
+                        'trip_name'      => "Trip {$num}",
+                        'display_label'  => "Trip {$num}",
+                        'departure_time' => null,
+                        'arrival_time'   => null,
+                    ];
+                }
             }
         }
 
@@ -344,39 +403,41 @@ final class AdmissionIntakeService
         if ($stopRow) {
             $matchedStopId = (int) $stopRow['id'];
             $matchedRouteId = (int) $stopRow['route_id'];
-            $pickupStopRaw = (string) $stopRow['form_option_label'];
         } else {
-            $matchedRouteId = $formRouteId ?? $this->ensureDefaultRoute($pdo);
-            $matchedStopId = $this->autoCreateStop($pdo, $matchedRouteId, $pickupStopRaw, $stopCode);
-            $autoCreatedStop = true;
+            // Decoupled rule: NEVER auto-create route_stops from form submissions!
+            // Store raw requested text; Admin assigns a real stop during Approval.
+            $warnings[] = 'Requested stop not matched to an active route stop — select one on approval';
         }
 
-        // 2. Match trip: exact selected_trip_id first -> (route_id, trip_number) -> auto-create
-        $targetRouteId = $matchedRouteId ?? $this->ensureDefaultRoute($pdo);
+        // 2. Read-only best-effort match for trip (NEVER auto-create trips!)
+        $matchedTripId = null;
+        $tripLabel = is_numeric($tripChoice) ? "Trip {$tripChoice}" : $tripChoiceRaw;
         $tripRow = false;
 
         if ($selectedTripId !== null) {
-            $tSql = 'SELECT id, route_id, trip_number, trip_name FROM trips WHERE id = ? AND is_active = 1';
-            $tParams = [$selectedTripId];
-            if ($formRouteId !== null) {
-                $tSql .= ' AND route_id = ?';
-                $tParams[] = $formRouteId;
-            }
-            if ($allowedTripIds !== []) {
-                $tSql .= ' AND id IN (' . implode(',', array_fill(0, count($allowedTripIds), '?')) . ')';
-                $tParams = array_merge($tParams, $allowedTripIds);
-            }
-            $tSql .= ' LIMIT 1';
+            $tSql = 'SELECT id, route_id, trip_number, trip_name FROM trips WHERE id = ? AND is_active = 1 LIMIT 1';
             $tById = $pdo->prepare($tSql);
-            $tById->execute($tParams);
+            $tById->execute([$selectedTripId]);
             $tripRow = $tById->fetch();
         }
 
         if (!$tripRow) {
-            $tripStmt = $pdo->prepare(
-                'SELECT id, route_id, trip_number, trip_name FROM trips WHERE route_id = ? AND UPPER(trip_number) = UPPER(?) AND is_active = 1 LIMIT 1'
-            );
-            $tripStmt->execute([$targetRouteId, $tripChoice]);
+            $targetRouteFilter = $matchedRouteId;
+            if ($targetRouteFilter !== null) {
+                $tripStmt = $pdo->prepare(
+                    'SELECT id, route_id, trip_number, trip_name FROM trips
+                     WHERE route_id = ? AND (UPPER(trip_number) = UPPER(?) OR UPPER(trip_name) = UPPER(?)) AND is_active = 1
+                     LIMIT 1'
+                );
+                $tripStmt->execute([$targetRouteFilter, $tripChoice, $tripChoiceRaw]);
+            } else {
+                $tripStmt = $pdo->prepare(
+                    'SELECT id, route_id, trip_number, trip_name FROM trips
+                     WHERE (UPPER(trip_number) = UPPER(?) OR UPPER(trip_name) = UPPER(?)) AND is_active = 1
+                     LIMIT 1'
+                );
+                $tripStmt->execute([$tripChoice, $tripChoiceRaw]);
+            }
             $tripRow = $tripStmt->fetch();
         }
 
@@ -385,9 +446,7 @@ final class AdmissionIntakeService
             $tripLabel = (string) $tripRow['trip_name'];
             $tripChoice = (string) $tripRow['trip_number'];
         } else {
-            $matchedTripId = $this->autoCreateTrip($pdo, $targetRouteId, $tripChoice);
-            $tripLabel = is_numeric($tripChoice) ? "Trip {$tripChoice}" : $tripChoice;
-            $autoCreatedTrip = true;
+            $warnings[] = 'Requested trip not matched to an active trip — select one on approval';
         }
 
         // Warn Admin about duplicate phone numbers (still save so nothing is silently lost)
@@ -520,99 +579,5 @@ final class AdmissionIntakeService
         $stmt->execute([$slug]);
         $row = $stmt->fetch();
         return $row ?: null;
-    }
-
-    private function ensureDefaultRoute(\PDO $pdo): int
-    {
-        $id = $pdo->query('SELECT id FROM routes WHERE is_active = 1 ORDER BY id ASC LIMIT 1')->fetchColumn();
-        if ($id !== false) {
-            return (int) $id;
-        }
-        $pdo->prepare(
-            "INSERT INTO routes (route_code, route_name, start_point, end_point, is_active)
-             VALUES ('R1', 'Main College Route', 'First Stop', 'College Campus', 1)"
-        )->execute();
-        return (int) $pdo->lastInsertId();
-    }
-
-    private function autoCreateStop(\PDO $pdo, int $routeId, string $rawLabel, ?string $preferredCode): int
-    {
-        $orderStmt = $pdo->prepare('SELECT COALESCE(MAX(stop_order), 0) FROM route_stops WHERE route_id = ?');
-        $orderStmt->execute([$routeId]);
-        $nextOrder = ((int) $orderStmt->fetchColumn()) + 1;
-
-        $feeStmt = $pdo->prepare(
-            'SELECT default_monthly_fee FROM route_stops WHERE route_id = ? AND default_monthly_fee > 0 ORDER BY stop_order ASC LIMIT 1'
-        );
-        $feeStmt->execute([$routeId]);
-        $feeVal = $feeStmt->fetchColumn();
-        $defaultFee = $feeVal !== false ? (float) $feeVal : 1500.00;
-
-        $code = $preferredCode !== null ? strtoupper(substr($preferredCode, 0, 10)) : '';
-        if ($code === '' && preg_match('/^([A-Z0-9]{1,4})\.\s*/i', $rawLabel, $m)) {
-            $code = strtoupper($m[1]);
-        }
-        if ($code === '') {
-            $code = 'S' . $nextOrder;
-        }
-        $chkCode = $pdo->prepare('SELECT id FROM route_stops WHERE route_id = ? AND stop_code = ? LIMIT 1');
-        $chkCode->execute([$routeId, $code]);
-        if ($chkCode->fetch()) {
-            $code = 'S' . $nextOrder;
-            $suffix = 1;
-            while (true) {
-                $chkCode->execute([$routeId, $code]);
-                if (!$chkCode->fetch()) {
-                    break;
-                }
-                $code = 'S' . $nextOrder . '_' . $suffix++;
-            }
-        }
-
-        $cleanName = preg_replace('/^[A-Z0-9]{1,4}\.\s*/i', '', trim($rawLabel)) ?? trim($rawLabel);
-        $displayName = mb_convert_case($cleanName !== '' ? $cleanName : trim($rawLabel), MB_CASE_TITLE, 'UTF-8');
-
-        $pdo->prepare(
-            'INSERT INTO route_stops (route_id, stop_code, form_option_label, display_name, stop_order, default_monthly_fee, is_active)
-             VALUES (?, ?, ?, ?, ?, ?, 1)'
-        )->execute([$routeId, $code, substr(trim($rawLabel), 0, 150), substr($displayName, 0, 150), $nextOrder, $defaultFee]);
-        $newStopId = (int) $pdo->lastInsertId();
-
-        $tripsStmt = $pdo->prepare('SELECT id FROM trips WHERE route_id = ? AND is_active = 1');
-        $tripsStmt->execute([$routeId]);
-        $etaStmt = $pdo->prepare(
-            'INSERT IGNORE INTO trip_stop_times (trip_id, route_stop_id, pickup_eta_time, drop_eta_time) VALUES (?, ?, NULL, NULL)'
-        );
-        foreach ($tripsStmt->fetchAll(\PDO::FETCH_COLUMN) as $tid) {
-            $etaStmt->execute([(int) $tid, $newStopId]);
-        }
-
-        return $newStopId;
-    }
-
-    private function autoCreateTrip(\PDO $pdo, int $routeId, string $tripChoice): int
-    {
-        $tripNumber = substr(trim($tripChoice), 0, 20);
-        $tripName = is_numeric($tripNumber) ? "Trip {$tripNumber}" : $tripNumber;
-
-        $pdo->prepare(
-            "INSERT INTO trips (route_id, bus_id, trip_number, trip_name, direction, departure_time, arrival_time, is_active)
-             VALUES (?, NULL, ?, ?, 'BOTH', '07:00:00', '08:15:00', 1)"
-        )->execute([$routeId, $tripNumber, substr($tripName, 0, 100)]);
-        $newTripId = (int) $pdo->lastInsertId();
-
-        $stopsStmt = $pdo->prepare('SELECT id FROM route_stops WHERE route_id = ? ORDER BY stop_order ASC');
-        $stopsStmt->execute([$routeId]);
-        $stops = $stopsStmt->fetchAll(\PDO::FETCH_COLUMN);
-        $total = count($stops);
-        $etaStmt = $pdo->prepare(
-            "INSERT IGNORE INTO trip_stop_times (trip_id, route_stop_id, pickup_eta_time, drop_eta_time)
-             VALUES (?, ?, ADDTIME('07:00:00', SEC_TO_TIME(? * 180)), ADDTIME('16:30:00', SEC_TO_TIME(? * 180)))"
-        );
-        foreach ($stops as $idx => $sid) {
-            $etaStmt->execute([$newTripId, (int) $sid, $idx, max(0, $total - 1 - $idx)]);
-        }
-
-        return $newTripId;
     }
 }

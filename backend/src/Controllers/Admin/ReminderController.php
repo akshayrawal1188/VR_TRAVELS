@@ -14,10 +14,12 @@ final class ReminderController
     public function students(Request $request): never
     {
         $items = $this->reminders->listStudents([
-            'billing_month' => $request->queryParam('billing_month'),
-            'status'        => $request->queryParam('status'),
-            'trip_id'       => $request->queryParam('trip_id'),
-            'q'             => $request->queryParam('q'),
+            'academic_year'  => $request->queryParam('academic_year'),
+            'billing_month'  => $request->queryParam('billing_month'),
+            'billing_months' => $request->queryParam('billing_months'),
+            'status'         => $request->queryParam('status'),
+            'trip_id'        => $request->queryParam('trip_id'),
+            'q'              => $request->queryParam('q'),
         ]);
         Response::json(['items' => $items]);
     }

@@ -214,19 +214,35 @@ final class FleetController
             throw new HttpException(404, 'Route not found.', 'NOT_FOUND');
         }
 
-        $usedStmt = $pdo->prepare(
+        $activeStmt = $pdo->prepare(
+            "SELECT COUNT(*) FROM student_trip_assignments sta
+             INNER JOIN trips t ON t.id = sta.trip_id
+             INNER JOIN students s ON s.id = sta.student_id
+             WHERE t.route_id = ? AND sta.is_active = 1 AND s.admission_status = 'APPROVED'"
+        );
+        $activeStmt->execute([$id]);
+        $activeCount = (int) $activeStmt->fetchColumn();
+        if ($activeCount > 0) {
+            throw new HttpException(
+                409,
+                "Cannot delete \"{$route['route_name']}\" because {$activeCount} active student(s) are assigned to its trips. Reassign students first (or delete only the individual empty trip).",
+                'ROUTE_IN_USE'
+            );
+        }
+
+        $histStmt = $pdo->prepare(
             'SELECT COUNT(*) FROM student_trip_assignments sta
              INNER JOIN trips t ON t.id = sta.trip_id
              WHERE t.route_id = ?'
         );
-        $usedStmt->execute([$id]);
-        $usedCount = (int) $usedStmt->fetchColumn();
-        if ($usedCount > 0) {
-            throw new HttpException(
-                409,
-                "Cannot delete \"{$route['route_name']}\" because {$usedCount} student assignment(s) reference its trips. Reassign students first.",
-                'ROUTE_IN_USE'
-            );
+        $histStmt->execute([$id]);
+        if ((int) $histStmt->fetchColumn() > 0) {
+            Database::transaction(static function (\PDO $pdo) use ($id): void {
+                $pdo->prepare('UPDATE routes SET is_active = 0 WHERE id = ?')->execute([$id]);
+                $pdo->prepare('UPDATE trips SET is_active = 0 WHERE route_id = ?')->execute([$id]);
+                $pdo->prepare('UPDATE route_stops SET is_active = 0 WHERE route_id = ?')->execute([$id]);
+            });
+            Response::json(null, 200, 'Route archived (past history preserved)');
         }
 
         $pdo->prepare('DELETE FROM routes WHERE id = ?')->execute([$id]);
@@ -505,13 +521,183 @@ final class FleetController
             'stop_code'         => $stopCode,
             'form_option_label' => $formLabel,
             'display_name'      => $displayName,
-        ], 201, 'Stop added and synced to Admission Form');
+        ], 201, 'Stop added to route');
+    }
+
+    /**
+     * Converts 0-based stop index into Excel-style stop codes: 0->A, 25->Z, 26->AA, 27->AB...
+     */
+    public static function indexToStopCode(int $index): string
+    {
+        $n = max(0, $index);
+        $code = '';
+        do {
+            $code = chr(65 + ($n % 26)) . $code;
+            $n = intdiv($n, 26) - 1;
+        } while ($n >= 0);
+        return $code;
+    }
+
+    /**
+     * Reorders all active stops on a route using drag-and-drop sequence,
+     * automatically re-lettering stop_code & form_option_label prefix to A, B, C...
+     * Safely avoids UNIQUE constraint collisions using a two-phase temporary rename.
+     */
+    public function reorderStops(Request $request): never
+    {
+        $routeId = (int) ($request->params['id'] ?? 0);
+        $b = $request->json();
+        $stopIds = $b['stop_ids'] ?? [];
+        $notifyStudents = !array_key_exists('notify_students', $b) || (bool) $b['notify_students'];
+        $adminUserId = (int) $request->auth['user_id'];
+
+        if (!is_array($stopIds) || $stopIds === []) {
+            throw new HttpException(422, 'Provide ordered stop_ids.', 'VALIDATION_ERROR');
+        }
+
+        $pdo = Database::connection();
+        $changes = Database::transaction(function (\PDO $pdo) use ($routeId, $stopIds): array {
+            $rChk = $pdo->prepare('SELECT id, route_name FROM routes WHERE id = ? LIMIT 1');
+            $rChk->execute([$routeId]);
+            $route = $rChk->fetch();
+            if (!$route) {
+                throw new HttpException(404, 'Route not found.', 'NOT_FOUND');
+            }
+
+            $allStmt = $pdo->prepare(
+                'SELECT id, stop_code, form_option_label, display_name, stop_order
+                 FROM route_stops WHERE route_id = ? AND is_active = 1
+                 ORDER BY stop_order ASC, id ASC FOR UPDATE'
+            );
+            $allStmt->execute([$routeId]);
+            $existingRows = $allStmt->fetchAll();
+            $existingById = [];
+            foreach ($existingRows as $row) {
+                $existingById[(int) $row['id']] = $row;
+            }
+            if ($existingById === []) {
+                return ['updated' => 0, 'changed_stops' => [], 'route_name' => (string) $route['route_name']];
+            }
+
+            // Build final ordered list (any omitted active stops stay appended in old order)
+            $orderedIds = [];
+            $seen = [];
+            foreach ($stopIds as $rawId) {
+                $sid = (int) $rawId;
+                if ($sid > 0 && isset($existingById[$sid]) && !isset($seen[$sid])) {
+                    $orderedIds[] = $sid;
+                    $seen[$sid] = true;
+                }
+            }
+            foreach ($existingRows as $row) {
+                $sid = (int) $row['id'];
+                if (!isset($seen[$sid])) {
+                    $orderedIds[] = $sid;
+                }
+            }
+
+            // Check inactive rows' codes so we don't collide with archived stops
+            $inactiveStmt = $pdo->prepare('SELECT UPPER(stop_code), UPPER(form_option_label) FROM route_stops WHERE route_id = ? AND is_active = 0');
+            $inactiveStmt->execute([$routeId]);
+            $reservedCodes = [];
+            $reservedLabels = [];
+            foreach ($inactiveStmt->fetchAll(\PDO::FETCH_NUM) as $pair) {
+                $reservedCodes[(string) $pair[0]] = true;
+                $reservedLabels[(string) $pair[1]] = true;
+            }
+
+            // Phase 1: assign collision-free temporary stop_code & form_option_label
+            $tmpStmt = $pdo->prepare('UPDATE route_stops SET stop_code = ?, form_option_label = ? WHERE id = ?');
+            foreach ($orderedIds as $sid) {
+                $tok = bin2hex(random_bytes(2));
+                $tmpStmt->execute(["_T{$sid}", "__TMP_{$sid}_{$tok}", $sid]);
+            }
+
+            // Phase 2: write final sequential stop_order + auto A, B, C... codes & prefixes
+            $updStmt = $pdo->prepare(
+                'UPDATE route_stops SET stop_code = ?, form_option_label = ?, stop_order = ? WHERE id = ?'
+            );
+            $changedStops = [];
+            foreach ($orderedIds as $idx => $sid) {
+                $old = $existingById[$sid];
+                $newCode = self::indexToStopCode($idx);
+                $suffixNum = 1;
+                while (isset($reservedCodes[strtoupper($newCode)])) {
+                    $newCode = self::indexToStopCode($idx) . $suffixNum++;
+                }
+                $reservedCodes[strtoupper($newCode)] = true;
+
+                $oldLabel = (string) $old['form_option_label'];
+                $baseName = trim((string) (preg_replace('/^[A-Z0-9]{1,5}\.\s*/i', '', $oldLabel) ?? $oldLabel));
+                if ($baseName === '') {
+                    $baseName = trim((string) $old['display_name']);
+                }
+                $newLabel = substr("{$newCode}. {$baseName}", 0, 150);
+                if (isset($reservedLabels[strtoupper($newLabel)])) {
+                    $newLabel = substr("{$newCode}. {$baseName} ({$sid})", 0, 150);
+                }
+                $reservedLabels[strtoupper($newLabel)] = true;
+
+                $updStmt->execute([$newCode, $newLabel, $idx + 1, $sid]);
+
+                if ((string) $old['stop_code'] !== $newCode || $oldLabel !== $newLabel) {
+                    $changedStops[$sid] = [
+                        'old_label' => $oldLabel,
+                        'new_label' => $newLabel,
+                        'new_code'  => $newCode,
+                    ];
+                }
+            }
+
+            return [
+                'updated'       => count($orderedIds),
+                'changed_stops' => $changedStops,
+                'route_name'    => (string) $route['route_name'],
+            ];
+        });
+
+        $notified = 0;
+        if ($notifyStudents && !empty($changes['changed_stops'])) {
+            $changedIds = array_keys($changes['changed_stops']);
+            $ph = implode(',', array_fill(0, count($changedIds), '?'));
+            $stStmt = $pdo->prepare(
+                "SELECT DISTINCT s.user_id, sta.route_stop_id
+                 FROM student_trip_assignments sta
+                 INNER JOIN students s ON s.id = sta.student_id
+                 WHERE sta.is_active = 1 AND s.admission_status = 'APPROVED'
+                   AND sta.route_stop_id IN ({$ph})"
+            );
+            $stStmt->execute($changedIds);
+            $specs = [];
+            foreach ($stStmt->fetchAll() as $row) {
+                $info = $changes['changed_stops'][(int) $row['route_stop_id']];
+                $specs[] = [
+                    'user_id'    => (int) $row['user_id'],
+                    'type'       => 'ROUTE_CHANGED',
+                    'title'      => 'Bus Route Updated',
+                    'body'       => "Your stop label on {$changes['route_name']} is now {$info['new_label']} (was {$info['old_label']}).",
+                    'data'       => ['route' => '/student/route'],
+                    'created_by' => $adminUserId,
+                ];
+            }
+            if ($specs !== []) {
+                $this->notifications->sendBatchNotifications($specs, true, false);
+                $notified = count($specs);
+            }
+        }
+
+        Response::json([
+            'updated'  => $changes['updated'],
+            'notified' => $notified,
+        ], 200, "Stops reordered (A–" . self::indexToStopCode(max(0, $changes['updated'] - 1)) . ")" . ($notified > 0 ? " · {$notified} student(s) notified" : ''));
     }
 
     public function updateStop(Request $request): never
     {
         $stopId = (int) ($request->params['id'] ?? 0);
         $b = $request->json();
+        $notifyStudents = !array_key_exists('notify_students', $b) || (bool) $b['notify_students'];
+        $adminUserId = (int) $request->auth['user_id'];
         $pdo = Database::connection();
         $stmt = $pdo->prepare('SELECT * FROM route_stops WHERE id = ? LIMIT 1');
         $stmt->execute([$stopId]);
@@ -520,17 +706,48 @@ final class FleetController
             throw new HttpException(404, 'Stop not found.', 'NOT_FOUND');
         }
 
+        $newDisplay = trim((string) ($b['display_name'] ?? $ex['display_name']));
+        $newLabel = trim((string) ($b['form_option_label'] ?? $ex['form_option_label']));
+        $oldLabel = (string) $ex['form_option_label'];
+
         $pdo->prepare(
             'UPDATE route_stops SET display_name = ?, form_option_label = ?, stop_order = ?, default_monthly_fee = ?, is_active = ? WHERE id = ?'
         )->execute([
-            trim((string) ($b['display_name'] ?? $ex['display_name'])),
-            trim((string) ($b['form_option_label'] ?? $ex['form_option_label'])),
+            $newDisplay,
+            $newLabel,
             isset($b['stop_order']) ? (int) $b['stop_order'] : (int) $ex['stop_order'],
             isset($b['default_monthly_fee']) && is_numeric($b['default_monthly_fee']) ? round((float) $b['default_monthly_fee'], 2) : (float) $ex['default_monthly_fee'],
             isset($b['is_active']) ? ((int) (bool) $b['is_active']) : (int) $ex['is_active'],
             $stopId,
         ]);
-        Response::json(null, 200, 'Stop updated');
+
+        $notified = 0;
+        if ($notifyStudents && ($newLabel !== $oldLabel || $newDisplay !== (string) $ex['display_name'])) {
+            $stStmt = $pdo->prepare(
+                "SELECT DISTINCT s.user_id
+                 FROM student_trip_assignments sta
+                 INNER JOIN students s ON s.id = sta.student_id
+                 WHERE sta.route_stop_id = ? AND sta.is_active = 1 AND s.admission_status = 'APPROVED'"
+            );
+            $stStmt->execute([$stopId]);
+            $specs = [];
+            foreach ($stStmt->fetchAll(\PDO::FETCH_COLUMN) as $uid) {
+                $specs[] = [
+                    'user_id'    => (int) $uid,
+                    'type'       => 'ROUTE_CHANGED',
+                    'title'      => 'Pickup Stop Updated',
+                    'body'       => "Your pickup stop has been updated from {$oldLabel} to {$newLabel}.",
+                    'data'       => ['route' => '/student/route'],
+                    'created_by' => $adminUserId,
+                ];
+            }
+            if ($specs !== []) {
+                $this->notifications->sendBatchNotifications($specs, true, false);
+                $notified = count($specs);
+            }
+        }
+
+        Response::json(['notified' => $notified], 200, $notified > 0 ? "Stop updated · {$notified} student(s) notified" : 'Stop updated');
     }
 
     public function deleteStop(Request $request): never
@@ -545,19 +762,117 @@ final class FleetController
             throw new HttpException(404, 'Stop not found.', 'NOT_FOUND');
         }
 
-        $usedStmt = $pdo->prepare('SELECT COUNT(*) FROM student_trip_assignments WHERE route_stop_id = ?');
-        $usedStmt->execute([$stopId]);
-        $usedCount = (int) $usedStmt->fetchColumn();
-        if ($usedCount > 0) {
+        $activeStmt = $pdo->prepare(
+            "SELECT COUNT(*) FROM student_trip_assignments sta
+             INNER JOIN students s ON s.id = sta.student_id
+             WHERE sta.route_stop_id = ? AND sta.is_active = 1 AND s.admission_status = 'APPROVED'"
+        );
+        $activeStmt->execute([$stopId]);
+        $activeCount = (int) $activeStmt->fetchColumn();
+        if ($activeCount > 0) {
             throw new HttpException(
                 409,
-                "Cannot delete \"{$stop['form_option_label']}\" because {$usedCount} student assignment(s) use this stop. Reassign students first.",
-                'STOP_IN_USE'
+                "Cannot delete \"{$stop['form_option_label']}\" because {$activeCount} active student(s) use this stop.",
+                'STOP_IN_USE',
+                ['active_student_count' => $activeCount]
             );
+        }
+
+        $histStmt = $pdo->prepare('SELECT COUNT(*) FROM student_trip_assignments WHERE route_stop_id = ?');
+        $histStmt->execute([$stopId]);
+        if ((int) $histStmt->fetchColumn() > 0) {
+            $pdo->prepare('UPDATE route_stops SET is_active = 0 WHERE id = ?')->execute([$stopId]);
+            Response::json(null, 200, 'Stop archived (past history preserved)');
         }
 
         $pdo->prepare('DELETE FROM route_stops WHERE id = ?')->execute([$stopId]);
         Response::json(null, 200, 'Stop deleted');
+    }
+
+    /**
+     * Atomically moves all active students from one stop to a replacement stop,
+     * sends ROUTE_CHANGED notifications to every affected student, and deletes/archives the old stop.
+     */
+    public function reassignAndDeleteStop(Request $request): never
+    {
+        $stopId = (int) ($request->params['id'] ?? 0);
+        $b = $request->json();
+        $replacementStopId = Validator::requirePositiveInt($b, 'replacement_stop_id', 'Replacement stop');
+        $notifyStudents = !array_key_exists('notify_students', $b) || (bool) $b['notify_students'];
+        $adminUserId = (int) $request->auth['user_id'];
+
+        if ($replacementStopId === $stopId) {
+            throw new HttpException(422, 'Replacement stop must be different from the stop being deleted.', 'VALIDATION_ERROR');
+        }
+
+        $result = Database::transaction(function (\PDO $pdo) use ($stopId, $replacementStopId): array {
+            $oldStmt = $pdo->prepare('SELECT id, route_id, form_option_label FROM route_stops WHERE id = ? FOR UPDATE');
+            $oldStmt->execute([$stopId]);
+            $oldStop = $oldStmt->fetch();
+            if (!$oldStop) {
+                throw new HttpException(404, 'Stop not found.', 'NOT_FOUND');
+            }
+
+            $newStmt = $pdo->prepare('SELECT id, route_id, form_option_label FROM route_stops WHERE id = ? AND is_active = 1 FOR UPDATE');
+            $newStmt->execute([$replacementStopId]);
+            $newStop = $newStmt->fetch();
+            if (!$newStop) {
+                throw new HttpException(422, 'Replacement stop not found or inactive.', 'INVALID_STOP');
+            }
+            if ((int) $newStop['route_id'] !== (int) $oldStop['route_id']) {
+                throw new HttpException(422, 'Replacement stop must belong to the same route.', 'ROUTE_MISMATCH');
+            }
+
+            $affectedStmt = $pdo->prepare(
+                "SELECT sta.id AS assignment_id, s.user_id, s.full_name
+                 FROM student_trip_assignments sta
+                 INNER JOIN students s ON s.id = sta.student_id
+                 WHERE sta.route_stop_id = ? AND sta.is_active = 1 AND s.admission_status = 'APPROVED'"
+            );
+            $affectedStmt->execute([$stopId]);
+            $affected = $affectedStmt->fetchAll();
+
+            if ($affected !== []) {
+                $pdo->prepare('UPDATE student_trip_assignments SET route_stop_id = ? WHERE route_stop_id = ? AND is_active = 1')
+                    ->execute([$replacementStopId, $stopId]);
+            }
+
+            $histStmt = $pdo->prepare('SELECT COUNT(*) FROM student_trip_assignments WHERE route_stop_id = ?');
+            $histStmt->execute([$stopId]);
+            if ((int) $histStmt->fetchColumn() > 0) {
+                $pdo->prepare('UPDATE route_stops SET is_active = 0 WHERE id = ?')->execute([$stopId]);
+            } else {
+                $pdo->prepare('DELETE FROM route_stops WHERE id = ?')->execute([$stopId]);
+            }
+
+            return [
+                'old_label' => (string) $oldStop['form_option_label'],
+                'new_label' => (string) $newStop['form_option_label'],
+                'affected'  => $affected,
+            ];
+        });
+
+        $notified = 0;
+        if ($notifyStudents && $result['affected'] !== []) {
+            $specs = [];
+            foreach ($result['affected'] as $row) {
+                $specs[] = [
+                    'user_id'    => (int) $row['user_id'],
+                    'type'       => 'ROUTE_CHANGED',
+                    'title'      => 'Pickup Stop Changed',
+                    'body'       => "Your pickup stop has been moved from {$result['old_label']} to {$result['new_label']}.",
+                    'data'       => ['route' => '/student/route'],
+                    'created_by' => $adminUserId,
+                ];
+            }
+            $this->notifications->sendBatchNotifications($specs, true, false);
+            $notified = count($specs);
+        }
+
+        Response::json([
+            'moved_students' => count($result['affected']),
+            'notified'       => $notified,
+        ], 200, "Moved " . count($result['affected']) . " student(s) to {$result['new_label']} and removed {$result['old_label']}");
     }
 
     public function createTrip(Request $request): never
@@ -642,20 +957,77 @@ final class FleetController
         Response::json(null, 200, 'Trip updated');
     }
 
+    /**
+     * Deletes a single trip (safe even when OTHER trips on the same route have students).
+     * Blocks only when active APPROVED students are assigned to THIS specific trip.
+     */
+    public function deleteTrip(Request $request): never
+    {
+        $tripId = (int) ($request->params['id'] ?? 0);
+        $pdo = Database::connection();
+
+        $chk = $pdo->prepare('SELECT id, trip_name FROM trips WHERE id = ? LIMIT 1');
+        $chk->execute([$tripId]);
+        $trip = $chk->fetch();
+        if (!$trip) {
+            throw new HttpException(404, 'Trip not found.', 'NOT_FOUND');
+        }
+
+        $activeStmt = $pdo->prepare(
+            "SELECT COUNT(*) FROM student_trip_assignments sta
+             INNER JOIN students s ON s.id = sta.student_id
+             WHERE sta.trip_id = ? AND sta.is_active = 1 AND s.admission_status = 'APPROVED'"
+        );
+        $activeStmt->execute([$tripId]);
+        $activeCount = (int) $activeStmt->fetchColumn();
+        if ($activeCount > 0) {
+            throw new HttpException(
+                409,
+                "Cannot delete \"{$trip['trip_name']}\" because {$activeCount} active student(s) are assigned to this trip. Reassign them first.",
+                'TRIP_IN_USE',
+                ['active_student_count' => $activeCount]
+            );
+        }
+
+        $histStmt = $pdo->prepare('SELECT COUNT(*) FROM student_trip_assignments WHERE trip_id = ?');
+        $histStmt->execute([$tripId]);
+        if ((int) $histStmt->fetchColumn() > 0) {
+            $pdo->prepare('UPDATE trips SET is_active = 0 WHERE id = ?')->execute([$tripId]);
+            Response::json(null, 200, 'Trip archived (past history preserved)');
+        }
+
+        $pdo->prepare('DELETE FROM trips WHERE id = ?')->execute([$tripId]);
+        Response::json(null, 200, 'Trip deleted');
+    }
+
     public function updateTripStopTimes(Request $request): never
     {
         $tripId = (int) ($request->params['id'] ?? 0);
-        $items = $request->json()['stop_times'] ?? [];
+        $b = $request->json();
+        $items = $b['stop_times'] ?? [];
+        $notifyStudents = !array_key_exists('notify_students', $b) || (bool) $b['notify_students'];
+        $adminUserId = (int) $request->auth['user_id'];
         if (!is_array($items)) {
             throw new HttpException(422, 'stop_times array is required.', 'VALIDATION_ERROR');
         }
 
         $pdo = Database::connection();
+        $oldStmt = $pdo->prepare('SELECT route_stop_id, pickup_eta_time, drop_eta_time FROM trip_stop_times WHERE trip_id = ?');
+        $oldStmt->execute([$tripId]);
+        $oldByStop = [];
+        foreach ($oldStmt->fetchAll() as $r) {
+            $oldByStop[(int) $r['route_stop_id']] = [
+                'pickup' => $r['pickup_eta_time'],
+                'drop'   => $r['drop_eta_time'],
+            ];
+        }
+
         $stmt = $pdo->prepare(
             'INSERT INTO trip_stop_times (trip_id, route_stop_id, pickup_eta_time, drop_eta_time)
              VALUES (?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE pickup_eta_time = VALUES(pickup_eta_time), drop_eta_time = VALUES(drop_eta_time)'
         );
+        $changedStopTimes = [];
         foreach ($items as $item) {
             $stopId = (int) ($item['route_stop_id'] ?? 0);
             if ($stopId <= 0) {
@@ -664,8 +1036,54 @@ final class FleetController
             $pickup = self::normalizeTimeInput($item['pickup_eta_time'] ?? null);
             $drop = self::normalizeTimeInput($item['drop_eta_time'] ?? null);
             $stmt->execute([$tripId, $stopId, $pickup, $drop]);
+
+            $prev = $oldByStop[$stopId] ?? ['pickup' => null, 'drop' => null];
+            if ($prev['pickup'] !== $pickup || $prev['drop'] !== $drop) {
+                $changedStopTimes[$stopId] = ['pickup' => $pickup, 'drop' => $drop];
+            }
         }
-        Response::json(null, 200, 'Stop ETAs saved');
+
+        $notified = 0;
+        if ($notifyStudents && $changedStopTimes !== []) {
+            $ids = array_keys($changedStopTimes);
+            $ph = implode(',', array_fill(0, count($ids), '?'));
+            $stStmt = $pdo->prepare(
+                "SELECT DISTINCT s.user_id, sta.route_stop_id, rs.form_option_label, t.trip_name
+                 FROM student_trip_assignments sta
+                 INNER JOIN students s ON s.id = sta.student_id
+                 INNER JOIN route_stops rs ON rs.id = sta.route_stop_id
+                 INNER JOIN trips t ON t.id = sta.trip_id
+                 WHERE sta.trip_id = ? AND sta.is_active = 1 AND s.admission_status = 'APPROVED'
+                   AND sta.route_stop_id IN ({$ph})"
+            );
+            $stStmt->execute(array_merge([$tripId], $ids));
+            $specs = [];
+            foreach ($stStmt->fetchAll() as $row) {
+                $tm = $changedStopTimes[(int) $row['route_stop_id']];
+                $parts = [];
+                if ($tm['pickup'] !== null) {
+                    $parts[] = 'Pickup ' . date('h:i A', strtotime($tm['pickup']));
+                }
+                if ($tm['drop'] !== null) {
+                    $parts[] = 'Drop ' . date('h:i A', strtotime($tm['drop']));
+                }
+                $timingText = $parts !== [] ? implode(', ', $parts) : 'cleared';
+                $specs[] = [
+                    'user_id'    => (int) $row['user_id'],
+                    'type'       => 'ROUTE_CHANGED',
+                    'title'      => 'Bus Timing Updated',
+                    'body'       => "{$row['trip_name']} timing for {$row['form_option_label']} is now {$timingText}.",
+                    'data'       => ['route' => '/student/route'],
+                    'created_by' => $adminUserId,
+                ];
+            }
+            if ($specs !== []) {
+                $this->notifications->sendBatchNotifications($specs, true, false);
+                $notified = count($specs);
+            }
+        }
+
+        Response::json(['notified' => $notified], 200, $notified > 0 ? "Stop ETAs saved · {$notified} student(s) notified" : 'Stop ETAs saved');
     }
 
     private static function normalizeTimeInput(mixed $raw): ?string

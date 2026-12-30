@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:uuid/uuid.dart';
+import '../../../core/l10n/app_l10n.dart';
 import '../../../core/models/models.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/formatters.dart';
@@ -85,6 +86,7 @@ class _AdminExpensesScreenState extends ConsumerState<AdminExpensesScreen> {
     final idemKey = _uuid.v4();
 
     if (!mounted) return;
+    final l10n = AppL10n(ref.read(appLanguageProvider));
     final saved = await showModalBottomSheet<bool>(
       context: context,
       isScrollControlled: true,
@@ -97,18 +99,18 @@ class _AdminExpensesScreenState extends ConsumerState<AdminExpensesScreen> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Text('Log Expense', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+                Text(l10n.tr('log_expense'), style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
                 const SizedBox(height: 12),
                 DropdownButtonFormField<int>(
                   initialValue: categoryId,
-                  decoration: const InputDecoration(labelText: 'Category'),
+                  decoration: InputDecoration(labelText: l10n.tr('category')),
                   items: _categories
                       .map((c) => DropdownMenuItem(value: c.id, child: Text(c.name)))
                       .toList(),
                   onChanged: (v) => setS(() => categoryId = v ?? categoryId),
                 ),
                 const SizedBox(height: 10),
-                TextField(controller: titleCtrl, decoration: const InputDecoration(labelText: 'Title (e.g. Diesel Refill)')),
+                TextField(controller: titleCtrl, decoration: InputDecoration(labelText: l10n.tr('title_expense_hint'))),
                 const SizedBox(height: 10),
                 Row(
                   children: [
@@ -116,14 +118,14 @@ class _AdminExpensesScreenState extends ConsumerState<AdminExpensesScreen> {
                       child: TextField(
                         controller: amountCtrl,
                         keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                        decoration: const InputDecoration(labelText: 'Amount (₹)'),
+                        decoration: InputDecoration(labelText: l10n.tr('amount_rs')),
                       ),
                     ),
                     const SizedBox(width: 10),
                     Expanded(
                       child: TextField(
                         controller: dateCtrl,
-                        decoration: const InputDecoration(labelText: 'Date (YYYY-MM-DD)'),
+                        decoration: InputDecoration(labelText: l10n.tr('date_ymd')),
                       ),
                     ),
                   ],
@@ -131,9 +133,9 @@ class _AdminExpensesScreenState extends ConsumerState<AdminExpensesScreen> {
                 const SizedBox(height: 10),
                 DropdownButtonFormField<int?>(
                   initialValue: busId,
-                  decoration: const InputDecoration(labelText: 'Bus (Optional)'),
+                  decoration: InputDecoration(labelText: l10n.tr('bus_optional')),
                   items: [
-                    const DropdownMenuItem<int?>(value: null, child: Text('General / Office')),
+                    DropdownMenuItem<int?>(value: null, child: Text(l10n.tr('general_office'))),
                     ...buses.map((b) => DropdownMenuItem<int?>(
                           value: b.id,
                           child: Text('${b.busCode} (${b.registrationNo})'),
@@ -142,23 +144,23 @@ class _AdminExpensesScreenState extends ConsumerState<AdminExpensesScreen> {
                   onChanged: (v) => setS(() => busId = v),
                 ),
                 const SizedBox(height: 10),
-                TextField(controller: vendorCtrl, decoration: const InputDecoration(labelText: 'Vendor / Payee')),
+                TextField(controller: vendorCtrl, decoration: InputDecoration(labelText: l10n.tr('vendor_payee'))),
                 const SizedBox(height: 10),
                 DropdownButtonFormField<String>(
                   initialValue: mode,
-                  decoration: const InputDecoration(labelText: 'Payment Mode'),
-                  items: const [
-                    DropdownMenuItem(value: 'CASH', child: Text('Cash')),
-                    DropdownMenuItem(value: 'UPI', child: Text('UPI')),
-                    DropdownMenuItem(value: 'BANK_TRANSFER', child: Text('Bank Transfer')),
-                    DropdownMenuItem(value: 'CHEQUE', child: Text('Cheque')),
+                  decoration: InputDecoration(labelText: l10n.tr('payment_mode')),
+                  items: [
+                    DropdownMenuItem(value: 'CASH', child: Text(l10n.tr('mode_cash'))),
+                    DropdownMenuItem(value: 'UPI', child: Text(l10n.tr('mode_upi'))),
+                    DropdownMenuItem(value: 'BANK_TRANSFER', child: Text(l10n.tr('mode_bank_transfer'))),
+                    DropdownMenuItem(value: 'CHEQUE', child: Text(l10n.tr('mode_cheque'))),
                   ],
                   onChanged: (v) => setS(() => mode = v ?? 'CASH'),
                 ),
                 const SizedBox(height: 10),
-                TextField(controller: refCtrl, decoration: const InputDecoration(labelText: 'Bill / Reference No.')),
+                TextField(controller: refCtrl, decoration: InputDecoration(labelText: l10n.tr('bill_ref_no'))),
                 const SizedBox(height: 10),
-                TextField(controller: notesCtrl, decoration: const InputDecoration(labelText: 'Notes')),
+                TextField(controller: notesCtrl, decoration: InputDecoration(labelText: l10n.tr('notes'))),
                 const SizedBox(height: 14),
                 ElevatedButton(
                   onPressed: () async {
@@ -183,7 +185,7 @@ class _AdminExpensesScreenState extends ConsumerState<AdminExpensesScreen> {
                       if (ctx.mounted) showAppSnack(ctx, e.toString(), isError: true);
                     }
                   },
-                  child: const Text('Save Expense'),
+                  child: Text(l10n.tr('save_expense')),
                 ),
               ],
             ),
@@ -193,11 +195,12 @@ class _AdminExpensesScreenState extends ConsumerState<AdminExpensesScreen> {
     );
     if (saved == true) {
       await _load();
-      if (mounted) showAppSnack(context, 'Expense logged');
+      if (mounted) showAppSnack(context, l10n.tr('expense_logged'));
     }
   }
 
   Future<void> _uploadBill(ExpenseItem item) async {
+    final l10n = AppL10n(ref.read(appLanguageProvider));
     final picker = ImagePicker();
     final xfile = await picker.pickImage(source: ImageSource.gallery, imageQuality: 80);
     if (xfile == null) return;
@@ -208,7 +211,7 @@ class _AdminExpensesScreenState extends ConsumerState<AdminExpensesScreen> {
         filePath: xfile.path,
         fileName: xfile.name,
       );
-      if (mounted) showAppSnack(context, 'Bill photo uploaded');
+      if (mounted) showAppSnack(context, l10n.tr('bill_photo_uploaded'));
       _load();
     } catch (e) {
       if (mounted) showAppSnack(context, e.toString(), isError: true);
@@ -216,14 +219,15 @@ class _AdminExpensesScreenState extends ConsumerState<AdminExpensesScreen> {
   }
 
   Future<void> _voidExpense(ExpenseItem item) async {
+    final l10n = AppL10n(ref.read(appLanguageProvider));
     final ctrl = TextEditingController();
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('Void "${item.title}"?'),
-        content: TextField(controller: ctrl, decoration: const InputDecoration(labelText: 'Void Reason')),
+        title: Text('${l10n.tr('void')} "${item.title}"?'),
+        content: TextField(controller: ctrl, decoration: InputDecoration(labelText: l10n.tr('void_reason'))),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(l10n.tr('cancel'))),
           FilledButton(
             style: FilledButton.styleFrom(backgroundColor: AppColors.danger),
             onPressed: () async {
@@ -234,7 +238,7 @@ class _AdminExpensesScreenState extends ConsumerState<AdminExpensesScreen> {
                 if (ctx.mounted) showAppSnack(ctx, e.toString(), isError: true);
               }
             },
-            child: const Text('Void'),
+            child: Text(l10n.tr('void')),
           ),
         ],
       ),
@@ -244,6 +248,7 @@ class _AdminExpensesScreenState extends ConsumerState<AdminExpensesScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppL10n(ref.watch(appLanguageProvider));
     return Scaffold(
       backgroundColor: Colors.transparent,
       floatingActionButton: FloatingActionButton.extended(
@@ -251,14 +256,14 @@ class _AdminExpensesScreenState extends ConsumerState<AdminExpensesScreen> {
         backgroundColor: AppColors.danger,
         foregroundColor: Colors.white,
         icon: const Icon(Icons.add),
-        label: const Text('Log Expense'),
+        label: Text(l10n.tr('log_expense')),
       ),
       body: Column(
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(14, 12, 14, 6),
             child: KpiCard(
-              title: 'Total Posted Expenses (${Formatters.date(Formatters.ymd(_from))} – ${Formatters.date(Formatters.ymd(_to))})',
+              title: '${l10n.tr('total_posted_expenses')} (${Formatters.date(Formatters.ymd(_from))} – ${Formatters.date(Formatters.ymd(_to))})',
               value: Formatters.money(_totalPosted),
               icon: Icons.account_balance_wallet_outlined,
               color: AppColors.danger,
@@ -270,7 +275,7 @@ class _AdminExpensesScreenState extends ConsumerState<AdminExpensesScreen> {
             child: Row(
               children: [
                 ChoiceChip(
-                  label: const Text('All'),
+                  label: Text(l10n.tr('all')),
                   selected: _filterCategoryId == null,
                   onSelected: (_) {
                     _filterCategoryId = null;
@@ -299,10 +304,10 @@ class _AdminExpensesScreenState extends ConsumerState<AdminExpensesScreen> {
                 : _error != null
                     ? ErrorState(message: _error!, onRetry: _load)
                     : _expenses.isEmpty
-                        ? const EmptyState(
+                        ? EmptyState(
                             icon: Icons.receipt_outlined,
-                            title: 'No expenses logged in this period',
-                            message: 'Tap "Log Expense" to record fuel, salaries, repairs, or misc costs.',
+                            title: l10n.tr('no_expenses_period'),
+                            message: l10n.tr('no_expenses_msg'),
                           )
                         : RefreshIndicator(
                             onRefresh: _load,
@@ -316,7 +321,7 @@ class _AdminExpensesScreenState extends ConsumerState<AdminExpensesScreen> {
                                   child: ListTile(
                                     title: Text(e.title, style: const TextStyle(fontWeight: FontWeight.w700)),
                                     subtitle: Text(
-                                      '${e.categoryName}${e.busCode != null ? " · ${e.busCode}" : ""} · ${Formatters.date(e.expenseDate)} · ${e.paymentMode}',
+                                      '${e.categoryName}${e.busCode != null ? " · ${e.busCode}" : ""} · ${Formatters.date(e.expenseDate)} · ${l10n.paymentModeLabel(e.paymentMode)}',
                                     ),
                                     trailing: Column(
                                       mainAxisAlignment: MainAxisAlignment.center,
@@ -342,7 +347,7 @@ class _AdminExpensesScreenState extends ConsumerState<AdminExpensesScreen> {
                                           children: [
                                             ListTile(
                                               leading: const Icon(Icons.upload_file),
-                                              title: const Text('Upload Bill Photo'),
+                                              title: Text(l10n.tr('upload_bill_photo')),
                                               onTap: () {
                                                 Navigator.pop(ctx);
                                                 _uploadBill(e);
@@ -351,7 +356,7 @@ class _AdminExpensesScreenState extends ConsumerState<AdminExpensesScreen> {
                                             if (e.status == 'POSTED')
                                               ListTile(
                                                 leading: const Icon(Icons.cancel_outlined, color: AppColors.danger),
-                                                title: const Text('Void Expense', style: TextStyle(color: AppColors.danger)),
+                                                title: Text(l10n.tr('void_expense'), style: const TextStyle(color: AppColors.danger)),
                                                 onTap: () {
                                                   Navigator.pop(ctx);
                                                   _voidExpense(e);

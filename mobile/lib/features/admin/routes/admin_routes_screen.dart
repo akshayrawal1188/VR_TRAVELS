@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/l10n/app_l10n.dart';
 import '../../../core/models/models.dart';
+import '../../../core/network/api_client.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/common_widgets.dart';
@@ -22,6 +23,22 @@ String _timeToHhMm(String? raw) {
   return '${parts[0].padLeft(2, '0')}:${parts[1].padLeft(2, '0')}';
 }
 
+/// Converts 0-based index into Excel-style stop codes: 0->A, 25->Z, 26->AA...
+String _indexToStopCode(int index) {
+  var n = index < 0 ? 0 : index;
+  var code = '';
+  do {
+    code = String.fromCharCode(65 + (n % 26)) + code;
+    n = (n ~/ 26) - 1;
+  } while (n >= 0);
+  return code;
+}
+
+String _stripStopCodePrefix(String raw) {
+  final clean = raw.replaceFirst(RegExp(r'^[A-Z0-9]{1,5}\.\s*', caseSensitive: false), '').trim();
+  return clean.isNotEmpty ? clean : raw.trim();
+}
+
 Future<String?> _pickTimeHhMm(BuildContext context, String? current) async {
   var initial = const TimeOfDay(hour: 7, minute: 0);
   if (current != null && current.contains(':')) {
@@ -35,6 +52,388 @@ Future<String?> _pickTimeHhMm(BuildContext context, String? current) async {
   final picked = await showTimePicker(context: context, initialTime: initial);
   if (picked == null) return null;
   return '${picked.hour.toString().padLeft(2, '0')}:${picked.minute.toString().padLeft(2, '0')}';
+}
+
+Future<bool> _deleteTripConfirm(
+  BuildContext context,
+  WidgetRef ref,
+  TripModel trip,
+) async {
+  bool deleting = false;
+  final ok = await showDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setS) => PopScope(
+        canPop: !deleting,
+        child: AlertDialog(
+          title: const Text('Delete Trip?'),
+          content: Text(
+            'Delete "${trip.tripName}" (${trip.routeName})?\n\nOther trips and students on this route will NOT be affected.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: deleting ? null : () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: AppColors.danger),
+              onPressed: deleting
+                  ? null
+                  : () async {
+                      setS(() => deleting = true);
+                      try {
+                        await ref.read(apiClientProvider).delete('/admin/trips/${trip.id}');
+                        if (ctx.mounted) Navigator.pop(ctx, true);
+                      } catch (e) {
+                        if (ctx.mounted) {
+                          setS(() => deleting = false);
+                          showAppSnack(ctx, e.toString(), isError: true);
+                        }
+                      }
+                    },
+              child: Text(deleting ? 'Deleting...' : 'Delete Trip'),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+  if (ok == true && context.mounted) {
+    showAppSnack(context, 'Trip deleted');
+    return true;
+  }
+  return false;
+}
+
+/// Deletes a stop immediately if unused, OR offers a clean "Move students & delete"
+/// popup when active students are assigned (sending ROUTE_CHANGED push alerts).
+Future<bool> _deleteOrReassignStop(
+  BuildContext context,
+  WidgetRef ref,
+  RouteStop stop,
+  List<RouteStop> sameRouteStops,
+) async {
+  final confirm = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('Delete Stop?'),
+      content: Text('Delete "${stop.formOptionLabel}" from this route?'),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(backgroundColor: AppColors.danger),
+          onPressed: () => Navigator.pop(ctx, true),
+          child: const Text('Delete'),
+        ),
+      ],
+    ),
+  );
+  if (confirm != true) return false;
+
+  try {
+    await ref.read(apiClientProvider).delete('/admin/stops/${stop.id}');
+    if (context.mounted) showAppSnack(context, 'Stop deleted');
+    return true;
+  } on ApiException catch (e) {
+    if (e.errorCode != 'STOP_IN_USE' || !context.mounted) {
+      if (context.mounted) showAppSnack(context, e.toString(), isError: true);
+      return false;
+    }
+
+    final candidates = sameRouteStops.where((s) => s.id != stop.id).toList();
+    if (candidates.isEmpty) {
+      showAppSnack(
+        context,
+        'Cannot delete the only stop on this route while students are assigned to it.',
+        isError: true,
+      );
+      return false;
+    }
+
+    int replacementId = candidates.first.id;
+    bool notifyStudents = true;
+    bool moving = false;
+
+    final moved = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => PopScope(
+          canPop: !moving,
+          child: AlertDialog(
+            title: const Text('Stop Has Assigned Students'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    e.message,
+                    style: const TextStyle(fontSize: 13),
+                  ),
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Move those students to:',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.primaryDark,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  DropdownButtonFormField<int>(
+                    isExpanded: true,
+                    initialValue: replacementId,
+                    items: candidates
+                        .map(
+                          (c) => DropdownMenuItem(
+                            value: c.id,
+                            child: Text(
+                              c.formOptionLabel,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: moving ? null : (v) => setS(() => replacementId = v ?? replacementId),
+                  ),
+                  const SizedBox(height: 6),
+                  SwitchListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    value: notifyStudents,
+                    title: const Text(
+                      'Notify moved students',
+                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                    ),
+                    onChanged: moving ? null : (v) => setS(() => notifyStudents = v),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: moving ? null : () => Navigator.pop(ctx, false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(backgroundColor: AppColors.danger),
+                onPressed: moving
+                    ? null
+                    : () async {
+                        setS(() => moving = true);
+                        try {
+                          await ref.read(apiClientProvider).post(
+                            '/admin/stops/${stop.id}/reassign-delete',
+                            data: {
+                              'replacement_stop_id': replacementId,
+                              'notify_students': notifyStudents,
+                            },
+                          );
+                          if (ctx.mounted) Navigator.pop(ctx, true);
+                        } catch (err) {
+                          if (ctx.mounted) {
+                            setS(() => moving = false);
+                            showAppSnack(ctx, err.toString(), isError: true);
+                          }
+                        }
+                      },
+                child: Text(moving ? 'Moving...' : 'Move & Delete'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (moved == true && context.mounted) {
+      showAppSnack(
+        context,
+        notifyStudents
+            ? 'Students moved & notified. Stop removed.'
+            : 'Students moved. Stop removed.',
+      );
+      return true;
+    }
+    return false;
+  } catch (e) {
+    if (context.mounted) showAppSnack(context, e.toString(), isError: true);
+    return false;
+  }
+}
+
+/// Standalone Add Stop dialog (independent from Admission Forms).
+Future<bool> _showAddStopDialog(
+  BuildContext context,
+  WidgetRef ref, {
+  required List<Map<String, dynamic>> routes,
+  required List<RouteStop> allStops,
+  int? fixedRouteId,
+}) async {
+  if (routes.isEmpty) {
+    showAppSnack(context, 'Add a route first before adding stops.', isError: true);
+    return false;
+  }
+
+  String suggestCode(int routeId) {
+    final count = allStops.where((s) => s.routeId == routeId).length;
+    final used = allStops
+        .where((s) => s.routeId == routeId)
+        .map((s) => s.stopCode.toUpperCase())
+        .toSet();
+    var idx = count;
+    while (used.contains(_indexToStopCode(idx))) {
+      idx++;
+    }
+    return _indexToStopCode(idx);
+  }
+
+  int suggestOrder(int routeId) {
+    final list = allStops.where((s) => s.routeId == routeId);
+    if (list.isEmpty) return 1;
+    return list.map((s) => s.stopOrder).reduce((a, b) => a > b ? a : b) + 1;
+  }
+
+  int selectedRouteId = fixedRouteId ?? (routes.first['id'] as num).toInt();
+  final nameCtrl = TextEditingController();
+  final codeCtrl = TextEditingController(text: suggestCode(selectedRouteId));
+  final orderCtrl = TextEditingController(text: '${suggestOrder(selectedRouteId)}');
+  final feeCtrl = TextEditingController(text: '1500');
+  bool saving = false;
+
+  final added = await showDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setS) => PopScope(
+        canPop: !saving,
+        child: AlertDialog(
+          title: const Text('Add Stop'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (fixedRouteId == null) ...[
+                  DropdownButtonFormField<int>(
+                    isExpanded: true,
+                    initialValue: routes.any((r) => (r['id'] as num).toInt() == selectedRouteId)
+                        ? selectedRouteId
+                        : (routes.first['id'] as num).toInt(),
+                    decoration: const InputDecoration(labelText: 'Route'),
+                    items: routes
+                        .map(
+                          (r) => DropdownMenuItem(
+                            value: (r['id'] as num).toInt(),
+                            child: Text(
+                              '${r['route_code']} · ${r['route_name']}',
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: saving
+                        ? null
+                        : (v) {
+                            if (v != null) {
+                              setS(() {
+                                selectedRouteId = v;
+                                codeCtrl.text = suggestCode(v);
+                                orderCtrl.text = '${suggestOrder(v)}';
+                              });
+                            }
+                          },
+                  ),
+                  const SizedBox(height: 10),
+                ],
+                TextField(
+                  controller: nameCtrl,
+                  enabled: !saving,
+                  textCapitalization: TextCapitalization.words,
+                  decoration: const InputDecoration(
+                    labelText: 'Stop Name *',
+                    hintText: 'e.g. Station Road',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: codeCtrl,
+                        enabled: !saving,
+                        textCapitalization: TextCapitalization.characters,
+                        decoration: const InputDecoration(labelText: 'Code (auto)'),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: TextField(
+                        controller: orderCtrl,
+                        enabled: !saving,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(labelText: 'Order'),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: feeCtrl,
+                  enabled: !saving,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  decoration: const InputDecoration(labelText: 'Default Monthly Fee (₹)'),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: saving ? null : () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: saving
+                  ? null
+                  : () async {
+                      final rawName = nameCtrl.text.trim();
+                      final code = codeCtrl.text.trim().toUpperCase();
+                      if (rawName.length < 2 || code.isEmpty) {
+                        showAppSnack(ctx, 'Enter Stop Name and Code.', isError: true);
+                        return;
+                      }
+                      final finalLabel = '$code. ${rawName.toUpperCase()}';
+                      setS(() => saving = true);
+                      try {
+                        await ref.read(apiClientProvider).post(
+                          '/admin/routes/$selectedRouteId/stops',
+                          data: {
+                            'stop_code': code,
+                            'form_option_label': finalLabel,
+                            'display_name': rawName,
+                            'stop_order': int.tryParse(orderCtrl.text.trim()) ?? suggestOrder(selectedRouteId),
+                            'default_monthly_fee': double.tryParse(feeCtrl.text.trim()) ?? 0,
+                          },
+                        );
+                        if (ctx.mounted) Navigator.pop(ctx, true);
+                      } catch (e) {
+                        if (ctx.mounted) {
+                          setS(() => saving = false);
+                          showAppSnack(ctx, e.toString(), isError: true);
+                        }
+                      }
+                    },
+              child: Text(saving ? 'Adding...' : 'Add Stop'),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+  return added == true;
 }
 
 class AdminRoutesScreen extends ConsumerWidget {
@@ -120,9 +519,100 @@ class _TripsTab extends ConsumerWidget {
     required this.buses,
   });
 
+  Future<void> _addRoute(BuildContext context, WidgetRef ref) async {
+    final nextIdx = routes.length + 1;
+    final codeCtrl = TextEditingController(text: 'R$nextIdx');
+    final nameCtrl = TextEditingController();
+    final startCtrl = TextEditingController();
+    final endCtrl = TextEditingController(text: 'College Campus');
+    bool saving = false;
+
+    final created = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => PopScope(
+          canPop: !saving,
+          child: AlertDialog(
+            title: const Text('Add New Route'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(
+                    controller: codeCtrl,
+                    enabled: !saving,
+                    textCapitalization: TextCapitalization.characters,
+                    decoration: const InputDecoration(labelText: 'Route Code (e.g. R2)'),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: nameCtrl,
+                    enabled: !saving,
+                    decoration: const InputDecoration(labelText: 'Route Name *', hintText: 'e.g. East City Route'),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: startCtrl,
+                    enabled: !saving,
+                    decoration: const InputDecoration(labelText: 'Start Point (optional)'),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: endCtrl,
+                    enabled: !saving,
+                    decoration: const InputDecoration(labelText: 'End Point (optional)'),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: saving ? null : () => Navigator.pop(ctx, false),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                onPressed: saving
+                    ? null
+                    : () async {
+                        final code = codeCtrl.text.trim().toUpperCase();
+                        final name = nameCtrl.text.trim();
+                        if (code.isEmpty || name.length < 2) {
+                          showAppSnack(ctx, 'Enter Route Code and Route Name.', isError: true);
+                          return;
+                        }
+                        setS(() => saving = true);
+                        try {
+                          await ref.read(apiClientProvider).post('/admin/routes', data: {
+                            'route_code': code,
+                            'route_name': name,
+                            'start_point': startCtrl.text.trim(),
+                            'end_point': endCtrl.text.trim(),
+                          });
+                          if (ctx.mounted) Navigator.pop(ctx, true);
+                        } catch (e) {
+                          if (ctx.mounted) {
+                            setS(() => saving = false);
+                            showAppSnack(ctx, e.toString(), isError: true);
+                          }
+                        }
+                      },
+                child: Text(saving ? 'Saving...' : 'Create Route'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (created == true) {
+      ref.invalidate(fleetOverviewProvider);
+      if (context.mounted) showAppSnack(context, 'Route created! Now add stops & trips.');
+    }
+  }
+
   Future<void> _addTrip(BuildContext context, WidgetRef ref) async {
     if (routes.isEmpty) {
-      showAppSnack(context, 'Create a form first to add routes & trips.', isError: true);
+      showAppSnack(context, 'Tap "New Route" first to create a route.', isError: true);
       return;
     }
     final numCtrl = TextEditingController();
@@ -131,112 +621,139 @@ class _TripsTab extends ConsumerWidget {
     int? busId = buses.isNotEmpty ? buses.first.id : null;
     String dep = '07:00';
     String arr = '08:15';
+    bool saving = false;
 
-    await showDialog<void>(
+    final created = await showDialog<bool>(
       context: context,
+      barrierDismissible: false,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setS) => AlertDialog(
-          title: const Text('Add New Trip'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                DropdownButtonFormField<int>(
-                  initialValue: routeId,
-                  decoration: const InputDecoration(labelText: 'Associated Route'),
-                  items: routes
-                      .map((r) => DropdownMenuItem(
+        builder: (ctx, setS) => PopScope(
+          canPop: !saving,
+          child: AlertDialog(
+            title: const Text('Add New Trip'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  DropdownButtonFormField<int>(
+                    isExpanded: true,
+                    initialValue: routeId,
+                    decoration: const InputDecoration(labelText: 'Route'),
+                    items: routes
+                        .map(
+                          (r) => DropdownMenuItem(
                             value: (r['id'] as num).toInt(),
-                            child: Text('${r['route_code']} · ${r['route_name']}'),
-                          ))
-                      .toList(),
-                  onChanged: (v) {
-                    if (v != null) {
-                      setS(() => routeId = v);
-                    }
-                  },
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: numCtrl,
-                  decoration: const InputDecoration(labelText: 'Trip Number (e.g. 3)'),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: nameCtrl,
-                  decoration: const InputDecoration(labelText: 'Trip Name (e.g. Trip 3)'),
-                ),
-                const SizedBox(height: 10),
-                DropdownButtonFormField<int?>(
-                  initialValue: busId,
-                  decoration: const InputDecoration(labelText: 'Assigned Bus'),
-                  items: [
-                    const DropdownMenuItem<int?>(value: null, child: Text('Unassigned')),
-                    ...buses.map((b) => DropdownMenuItem<int?>(
+                            child: Text(
+                              '${r['route_code']} · ${r['route_name']}',
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: saving ? null : (v) => setS(() => routeId = v ?? routeId),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: numCtrl,
+                    enabled: !saving,
+                    decoration: const InputDecoration(labelText: 'Trip Number (e.g. 3)'),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: nameCtrl,
+                    enabled: !saving,
+                    decoration: const InputDecoration(labelText: 'Trip Name (e.g. Trip 3)'),
+                  ),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<int?>(
+                    isExpanded: true,
+                    initialValue: busId,
+                    decoration: const InputDecoration(labelText: 'Assigned Bus'),
+                    items: [
+                      const DropdownMenuItem<int?>(value: null, child: Text('Unassigned')),
+                      ...buses.map(
+                        (b) => DropdownMenuItem<int?>(
                           value: b.id,
-                          child: Text('${b.busCode} (${b.registrationNo})'),
-                        )),
-                  ],
-                  onChanged: (v) => setS(() => busId = v),
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        onPressed: () async {
-                          final p = await _pickTimeHhMm(ctx, dep);
-                          if (p != null) {
-                            setS(() => dep = p);
-                          }
-                        },
-                        icon: const Icon(Icons.schedule, size: 16),
-                        label: Text('Dep $dep'),
+                          child: Text(
+                            '${b.busCode} (${b.registrationNo})',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        onPressed: () async {
-                          final p = await _pickTimeHhMm(ctx, arr);
-                          if (p != null) {
-                            setS(() => arr = p);
-                          }
-                        },
-                        icon: const Icon(Icons.flag_outlined, size: 16),
-                        label: Text('Arr $arr'),
+                    ],
+                    onChanged: saving ? null : (v) => setS(() => busId = v),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: saving
+                              ? null
+                              : () async {
+                                  final p = await _pickTimeHhMm(ctx, dep);
+                                  if (p != null && ctx.mounted) setS(() => dep = p);
+                                },
+                          icon: const Icon(Icons.schedule, size: 16),
+                          label: Text('Dep $dep'),
+                        ),
                       ),
-                    ),
-                  ],
-                ),
-              ],
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: saving
+                              ? null
+                              : () async {
+                                  final p = await _pickTimeHhMm(ctx, arr);
+                                  if (p != null && ctx.mounted) setS(() => arr = p);
+                                },
+                          icon: const Icon(Icons.flag_outlined, size: 16),
+                          label: Text('Arr $arr'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
+            actions: [
+              TextButton(
+                onPressed: saving ? null : () => Navigator.pop(ctx, false),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                onPressed: saving
+                    ? null
+                    : () async {
+                        setS(() => saving = true);
+                        try {
+                          await ref.read(apiClientProvider).post('/admin/trips', data: {
+                            'route_id': routeId,
+                            'bus_id': busId,
+                            'trip_number': numCtrl.text.trim(),
+                            'trip_name': nameCtrl.text.trim(),
+                            'departure_time': '$dep:00',
+                            'arrival_time': '$arr:00',
+                          });
+                          if (ctx.mounted) Navigator.pop(ctx, true);
+                        } catch (e) {
+                          if (ctx.mounted) {
+                            setS(() => saving = false);
+                            showAppSnack(ctx, e.toString(), isError: true);
+                          }
+                        }
+                      },
+                child: Text(saving ? 'Saving...' : 'Save'),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-            ElevatedButton(
-              onPressed: () async {
-                try {
-                  await ref.read(apiClientProvider).post('/admin/trips', data: {
-                    'route_id': routeId,
-                    'bus_id': busId,
-                    'trip_number': numCtrl.text.trim(),
-                    'trip_name': nameCtrl.text.trim(),
-                    'departure_time': '$dep:00',
-                    'arrival_time': '$arr:00',
-                  });
-                  ref.invalidate(fleetOverviewProvider);
-                  if (ctx.mounted) Navigator.pop(ctx);
-                } catch (e) {
-                  if (ctx.mounted) showAppSnack(ctx, e.toString(), isError: true);
-                }
-              },
-              child: const Text('Save'),
-            ),
-          ],
         ),
       ),
     );
+    if (created == true) {
+      ref.invalidate(fleetOverviewProvider);
+      if (context.mounted) showAppSnack(context, 'Trip added');
+    }
   }
 
   @override
@@ -256,6 +773,26 @@ class _TripsTab extends ConsumerWidget {
         child: ListView(
           padding: const EdgeInsets.fromLTRB(14, 12, 14, 88),
           children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '${routes.length} Route(s) · ${trips.length} Trip(s)',
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w800,
+                      color: AppColors.primaryDark,
+                    ),
+                  ),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => _addRoute(context, ref),
+                  icon: const Icon(Icons.add_road, size: 17),
+                  label: Text(l10n.tr('new_route')),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
             Container(
               padding: const EdgeInsets.all(10),
               margin: const EdgeInsets.only(bottom: 10),
@@ -355,6 +892,18 @@ class _TripsTab extends ConsumerWidget {
                                   style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: AppColors.primary),
                                 ),
                                 const Spacer(),
+                                if (t.assignedCount == 0)
+                                  IconButton(
+                                    visualDensity: VisualDensity.compact,
+                                    tooltip: 'Delete empty trip',
+                                    icon: const Icon(Icons.delete_outline, size: 19, color: AppColors.danger),
+                                    onPressed: () async {
+                                      final deleted = await _deleteTripConfirm(context, ref, t);
+                                      if (deleted) {
+                                        ref.invalidate(fleetOverviewProvider);
+                                      }
+                                    },
+                                  ),
                                 const Text(
                                   'Open Route',
                                   style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: AppColors.accent),
@@ -376,10 +925,12 @@ class _TripsTab extends ConsumerWidget {
   }
 }
 
-/// Vertical transit-style route timeline inspired by Where-Is-My-Train:
-///   [Pickup ETA] | ● Track ● | [Stop Name + Inline Edit Chip + Delete] | [Drop ETA]
-/// Supports editing Trip, editing Route, editing Stop & Pickup/Drop timings,
-/// deleting individual stops, and deleting the entire route.
+/// Clean transit-style Route Map:
+/// - No duplicate header buttons (`Add Stop`, `Reorder`, `Edit Trip`; `Edit/Delete Route` in `⋮`)
+/// - Tap stop name/chip to edit (with Notify affected students toggle)
+/// - Tap Pickup/Drop time to edit ETAs (with Notify toggle on Save bar)
+/// - Drag-and-drop `Reorder` mode with auto A, B, C... re-lettering
+/// - Crash/ANR-free CustomPaint track (zero IntrinsicHeight)
 class _TripDetailScreen extends ConsumerStatefulWidget {
   final int tripId;
   const _TripDetailScreen({required this.tripId});
@@ -391,6 +942,12 @@ class _TripDetailScreen extends ConsumerStatefulWidget {
 class _TripDetailScreenState extends ConsumerState<_TripDetailScreen> {
   final Map<int, ({String pickup, String drop})> _editedTimes = {};
   bool _savingTimes = false;
+  bool _notifyOnTimeSave = true;
+
+  bool _reordering = false;
+  bool _savingOrder = false;
+  bool _notifyOnReorder = true;
+  List<RouteStop> _draftStops = [];
 
   ({String pickup, String drop}) _effectiveEta(
     Map<String, dynamic> stopTimesMap,
@@ -420,17 +977,56 @@ class _TripDetailScreenState extends ConsumerState<_TripDetailScreen> {
           'drop_eta_time': eta.drop.isEmpty ? null : '${eta.drop}:00',
         };
       }).toList();
-      await ref.read(apiClientProvider).put(
+      final res = await ref.read(apiClientProvider).put(
         '/admin/trips/${widget.tripId}/stop-times',
-        data: {'stop_times': payload},
-      );
+        data: {
+          'stop_times': payload,
+          'notify_students': _notifyOnTimeSave,
+        },
+      ) as Map<String, dynamic>?;
       _editedTimes.clear();
       ref.invalidate(fleetOverviewProvider);
-      if (mounted) showAppSnack(context, 'Stop timings saved!');
+      if (mounted) {
+        final n = (res?['notified'] as num?)?.toInt() ?? 0;
+        showAppSnack(
+          context,
+          n > 0 ? 'Stop timings saved · $n student(s) notified!' : 'Stop timings saved!',
+        );
+      }
     } catch (e) {
       if (mounted) showAppSnack(context, e.toString(), isError: true);
     } finally {
       if (mounted) setState(() => _savingTimes = false);
+    }
+  }
+
+  Future<void> _saveReorderedStops(int routeId) async {
+    if (_draftStops.isEmpty) return;
+    setState(() => _savingOrder = true);
+    try {
+      final res = await ref.read(apiClientProvider).put(
+        '/admin/routes/$routeId/stops/reorder',
+        data: {
+          'stop_ids': _draftStops.map((s) => s.id).toList(),
+          'notify_students': _notifyOnReorder,
+        },
+      ) as Map<String, dynamic>?;
+      _reordering = false;
+      _draftStops = [];
+      ref.invalidate(fleetOverviewProvider);
+      if (mounted) {
+        final n = (res?['notified'] as num?)?.toInt() ?? 0;
+        showAppSnack(
+          context,
+          n > 0
+              ? 'Stops reordered (A–${_indexToStopCode((res?['updated'] as int? ?? 1) - 1)}) · $n student(s) notified!'
+              : 'Stops reordered with updated A, B, C codes!',
+        );
+      }
+    } catch (e) {
+      if (mounted) showAppSnack(context, e.toString(), isError: true);
+    } finally {
+      if (mounted) setState(() => _savingOrder = false);
     }
   }
 
@@ -442,51 +1038,69 @@ class _TripDetailScreenState extends ConsumerState<_TripDetailScreen> {
     final distCtrl = TextEditingController(
       text: route['distance_km'] != null ? route['distance_km'].toString() : '',
     );
+    bool saving = false;
 
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Edit Route Details'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(controller: codeCtrl, decoration: const InputDecoration(labelText: 'Route Code')),
-              const SizedBox(height: 10),
-              TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: 'Route Name')),
-              const SizedBox(height: 10),
-              TextField(controller: startCtrl, decoration: const InputDecoration(labelText: 'Start Point')),
-              const SizedBox(height: 10),
-              TextField(controller: endCtrl, decoration: const InputDecoration(labelText: 'End Point')),
-              const SizedBox(height: 10),
-              TextField(
-                controller: distCtrl,
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                decoration: const InputDecoration(labelText: 'Distance (km, optional)'),
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => PopScope(
+          canPop: !saving,
+          child: AlertDialog(
+            title: const Text('Edit Route Details'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(controller: codeCtrl, enabled: !saving, decoration: const InputDecoration(labelText: 'Route Code')),
+                  const SizedBox(height: 10),
+                  TextField(controller: nameCtrl, enabled: !saving, decoration: const InputDecoration(labelText: 'Route Name')),
+                  const SizedBox(height: 10),
+                  TextField(controller: startCtrl, enabled: !saving, decoration: const InputDecoration(labelText: 'Start Point')),
+                  const SizedBox(height: 10),
+                  TextField(controller: endCtrl, enabled: !saving, decoration: const InputDecoration(labelText: 'End Point')),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: distCtrl,
+                    enabled: !saving,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    decoration: const InputDecoration(labelText: 'Distance (km, optional)'),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: saving ? null : () => Navigator.pop(ctx, false),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                onPressed: saving
+                    ? null
+                    : () async {
+                        setS(() => saving = true);
+                        try {
+                          await ref.read(apiClientProvider).patch('/admin/routes/${route['id']}', data: {
+                            'route_code': codeCtrl.text.trim(),
+                            'route_name': nameCtrl.text.trim(),
+                            'start_point': startCtrl.text.trim(),
+                            'end_point': endCtrl.text.trim(),
+                            if (distCtrl.text.trim().isNotEmpty)
+                              'distance_km': double.tryParse(distCtrl.text.trim()),
+                          });
+                          if (ctx.mounted) Navigator.pop(ctx, true);
+                        } catch (e) {
+                          if (ctx.mounted) {
+                            setS(() => saving = false);
+                            showAppSnack(ctx, e.toString(), isError: true);
+                          }
+                        }
+                      },
+                child: Text(saving ? 'Saving...' : 'Save Route'),
               ),
             ],
           ),
         ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          ElevatedButton(
-            onPressed: () async {
-              try {
-                await ref.read(apiClientProvider).patch('/admin/routes/${route['id']}', data: {
-                  'route_code': codeCtrl.text.trim(),
-                  'route_name': nameCtrl.text.trim(),
-                  'start_point': startCtrl.text.trim(),
-                  'end_point': endCtrl.text.trim(),
-                  if (distCtrl.text.trim().isNotEmpty) 'distance_km': double.tryParse(distCtrl.text.trim()),
-                });
-                if (ctx.mounted) Navigator.pop(ctx, true);
-              } catch (e) {
-                if (ctx.mounted) showAppSnack(ctx, e.toString(), isError: true);
-              }
-            },
-            child: const Text('Save Route'),
-          ),
-        ],
       ),
     );
     if (ok == true) {
@@ -501,7 +1115,7 @@ class _TripDetailScreenState extends ConsumerState<_TripDetailScreen> {
       builder: (ctx) => AlertDialog(
         title: const Text('Delete Entire Route?'),
         content: Text(
-          'This will permanently delete "${route['route_name']}" along with its stops and trips.\n\nIf students are currently assigned to this route, deletion will be blocked until they are reassigned.',
+          'This will permanently delete "${route['route_name']}" along with its stops and trips.\n\nIf students are assigned to this route, deletion will be blocked until they are reassigned.',
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
@@ -527,119 +1141,107 @@ class _TripDetailScreenState extends ConsumerState<_TripDetailScreen> {
     }
   }
 
-  Future<void> _deleteStopConfirm(RouteStop stop) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Delete Stop?'),
-        content: Text(
-          'Delete "${stop.formOptionLabel}" from this route?\n\nIf students are assigned to this stop, deletion will be blocked until they are reassigned.',
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: AppColors.danger),
-            onPressed: () async {
-              try {
-                await ref.read(apiClientProvider).delete('/admin/stops/${stop.id}');
-                if (ctx.mounted) Navigator.pop(ctx, true);
-              } catch (e) {
-                if (ctx.mounted) showAppSnack(ctx, e.toString(), isError: true);
-              }
-            },
-            child: const Text('Delete'),
-          ),
-        ],
-      ),
-    );
-    if (ok == true && mounted) {
-      _editedTimes.remove(stop.id);
-      ref.invalidate(fleetOverviewProvider);
-      showAppSnack(context, 'Stop deleted');
-    }
-  }
-
   Future<void> _editTripDialog(TripModel trip, List<BusModel> buses) async {
     final nameCtrl = TextEditingController(text: trip.tripName);
     int? busId = trip.busId;
     String dep = _timeToHhMm(trip.departureTime).isEmpty ? '07:00' : _timeToHhMm(trip.departureTime);
     String arr = _timeToHhMm(trip.arrivalTime).isEmpty ? '08:15' : _timeToHhMm(trip.arrivalTime);
+    bool saving = false;
 
     final ok = await showDialog<bool>(
       context: context,
+      barrierDismissible: false,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setS) => AlertDialog(
-          title: Text('Edit ${trip.tripName}'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: 'Trip Name')),
-                const SizedBox(height: 10),
-                DropdownButtonFormField<int?>(
-                  initialValue: buses.any((b) => b.id == busId) ? busId : null,
-                  decoration: const InputDecoration(labelText: 'Assigned Bus'),
-                  items: [
-                    const DropdownMenuItem<int?>(value: null, child: Text('Unassigned')),
-                    ...buses.map((b) => DropdownMenuItem<int?>(
+        builder: (ctx, setS) => PopScope(
+          canPop: !saving,
+          child: AlertDialog(
+            title: Text('Edit ${trip.tripName}'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(controller: nameCtrl, enabled: !saving, decoration: const InputDecoration(labelText: 'Trip Name')),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<int?>(
+                    isExpanded: true,
+                    initialValue: buses.any((b) => b.id == busId) ? busId : null,
+                    decoration: const InputDecoration(labelText: 'Assigned Bus'),
+                    items: [
+                      const DropdownMenuItem<int?>(value: null, child: Text('Unassigned')),
+                      ...buses.map(
+                        (b) => DropdownMenuItem<int?>(
                           value: b.id,
-                          child: Text('${b.busCode} (${b.registrationNo})'),
-                        )),
-                  ],
-                  onChanged: (v) => setS(() => busId = v),
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        onPressed: () async {
-                          final p = await _pickTimeHhMm(ctx, dep);
-                          if (p != null) {
-                            setS(() => dep = p);
-                          }
-                        },
-                        icon: const Icon(Icons.schedule, size: 16),
-                        label: Text('Dep $dep'),
+                          child: Text(
+                            '${b.busCode} (${b.registrationNo})',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        onPressed: () async {
-                          final p = await _pickTimeHhMm(ctx, arr);
-                          if (p != null) {
-                            setS(() => arr = p);
-                          }
-                        },
-                        icon: const Icon(Icons.flag_outlined, size: 16),
-                        label: Text('Arr $arr'),
+                    ],
+                    onChanged: saving ? null : (v) => setS(() => busId = v),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: saving
+                              ? null
+                              : () async {
+                                  final p = await _pickTimeHhMm(ctx, dep);
+                                  if (p != null && ctx.mounted) setS(() => dep = p);
+                                },
+                          icon: const Icon(Icons.schedule, size: 16),
+                          label: Text('Dep $dep'),
+                        ),
                       ),
-                    ),
-                  ],
-                ),
-              ],
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: saving
+                              ? null
+                              : () async {
+                                  final p = await _pickTimeHhMm(ctx, arr);
+                                  if (p != null && ctx.mounted) setS(() => arr = p);
+                                },
+                          icon: const Icon(Icons.flag_outlined, size: 16),
+                          label: Text('Arr $arr'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
+            actions: [
+              TextButton(
+                onPressed: saving ? null : () => Navigator.pop(ctx, false),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                onPressed: saving
+                    ? null
+                    : () async {
+                        setS(() => saving = true);
+                        try {
+                          await ref.read(apiClientProvider).patch('/admin/trips/${trip.id}', data: {
+                            'trip_name': nameCtrl.text.trim(),
+                            'bus_id': busId,
+                            'departure_time': '$dep:00',
+                            'arrival_time': '$arr:00',
+                          });
+                          if (ctx.mounted) Navigator.pop(ctx, true);
+                        } catch (e) {
+                          if (ctx.mounted) {
+                            setS(() => saving = false);
+                            showAppSnack(ctx, e.toString(), isError: true);
+                          }
+                        }
+                      },
+                child: Text(saving ? 'Saving...' : 'Save Trip'),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-            ElevatedButton(
-              onPressed: () async {
-                try {
-                  await ref.read(apiClientProvider).patch('/admin/trips/${trip.id}', data: {
-                    'trip_name': nameCtrl.text.trim(),
-                    'bus_id': busId,
-                    'departure_time': '$dep:00',
-                    'arrival_time': '$arr:00',
-                  });
-                  if (ctx.mounted) Navigator.pop(ctx, true);
-                } catch (e) {
-                  if (ctx.mounted) showAppSnack(ctx, e.toString(), isError: true);
-                }
-              },
-              child: const Text('Save Trip'),
-            ),
-          ],
         ),
       ),
     );
@@ -649,71 +1251,94 @@ class _TripDetailScreenState extends ConsumerState<_TripDetailScreen> {
     }
   }
 
-  Future<void> _editStopDialog(RouteStop s) async {
+  Future<void> _editStopDialog(RouteStop s, List<RouteStop> routeStops) async {
     final labelCtrl = TextEditingController(text: s.formOptionLabel);
     final nameCtrl = TextEditingController(text: s.displayName);
-    final orderCtrl = TextEditingController(text: '${s.stopOrder}');
+    bool notifyStudents = true;
+    bool saving = false;
 
-    final ok = await showDialog<bool>(
+    final action = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('Edit Stop ${s.stopCode}'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(controller: labelCtrl, decoration: const InputDecoration(labelText: 'Form Label')),
-              const SizedBox(height: 8),
-              TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: 'Display Name')),
-              const SizedBox(height: 8),
-              TextField(controller: orderCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Stop Order')),
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => PopScope(
+          canPop: !saving,
+          child: AlertDialog(
+            title: Text('Edit Stop ${s.stopCode}'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(
+                    controller: labelCtrl,
+                    enabled: !saving,
+                    decoration: const InputDecoration(labelText: 'Stop Label'),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: nameCtrl,
+                    enabled: !saving,
+                    decoration: const InputDecoration(labelText: 'Display Name'),
+                  ),
+                  const SizedBox(height: 8),
+                  SwitchListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    value: notifyStudents,
+                    title: const Text(
+                      'Notify affected students',
+                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                    ),
+                    onChanged: saving ? null : (v) => setS(() => notifyStudents = v),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                style: TextButton.styleFrom(foregroundColor: AppColors.danger),
+                onPressed: saving ? null : () => Navigator.pop(ctx, 'delete'),
+                child: const Text('Delete'),
+              ),
+              TextButton(
+                onPressed: saving ? null : () => Navigator.pop(ctx, 'cancel'),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                onPressed: saving
+                    ? null
+                    : () async {
+                        setS(() => saving = true);
+                        try {
+                          await ref.read(apiClientProvider).patch('/admin/stops/${s.id}', data: {
+                            'form_option_label': labelCtrl.text.trim(),
+                            'display_name': nameCtrl.text.trim(),
+                            'notify_students': notifyStudents,
+                          });
+                          if (ctx.mounted) Navigator.pop(ctx, 'save');
+                        } catch (e) {
+                          if (ctx.mounted) {
+                            setS(() => saving = false);
+                            showAppSnack(ctx, e.toString(), isError: true);
+                          }
+                        }
+                      },
+                child: Text(saving ? 'Saving...' : 'Save'),
+              ),
             ],
           ),
         ),
-        actions: [
-          TextButton(
-            style: TextButton.styleFrom(foregroundColor: AppColors.danger),
-            onPressed: () {
-              Navigator.pop(ctx, false);
-              _deleteStopConfirm(s);
-            },
-            child: const Text('Delete'),
-          ),
-          const Spacer(),
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          ElevatedButton(
-            onPressed: () async {
-              try {
-                await ref.read(apiClientProvider).patch('/admin/stops/${s.id}', data: {
-                  'form_option_label': labelCtrl.text.trim(),
-                  'display_name': nameCtrl.text.trim(),
-                  'stop_order': int.tryParse(orderCtrl.text.trim()) ?? s.stopOrder,
-                });
-                if (ctx.mounted) Navigator.pop(ctx, true);
-              } catch (e) {
-                if (ctx.mounted) showAppSnack(ctx, e.toString(), isError: true);
-              }
-            },
-            child: const Text('Save'),
-          ),
-        ],
       ),
     );
-    if (ok == true) {
+    if (action == 'delete' && mounted) {
+      final deleted = await _deleteOrReassignStop(context, ref, s, routeStops);
+      if (deleted) {
+        _editedTimes.remove(s.id);
+        ref.invalidate(fleetOverviewProvider);
+      }
+    } else if (action == 'save') {
       ref.invalidate(fleetOverviewProvider);
       if (mounted) showAppSnack(context, 'Stop updated!');
-    }
-  }
-
-  Future<void> _openAddStopsFromFormSheet(int routeId) async {
-    final added = await showModalBottomSheet<int>(
-      context: context,
-      isScrollControlled: true,
-      builder: (_) => _AddStopsFromFormSheet(routeId: routeId),
-    );
-    if (added != null && added > 0 && mounted) {
-      ref.invalidate(fleetOverviewProvider);
-      showAppSnack(context, 'Added $added stop(s) from Admission Form!');
     }
   }
 
@@ -788,8 +1413,10 @@ class _TripDetailScreenState extends ConsumerState<_TripDetailScreen> {
         final buses = (data['buses'] as List<dynamic>? ?? [])
             .map((e) => BusModel.fromJson(e as Map<String, dynamic>))
             .toList();
-        final routeStops = (data['stops'] as List<dynamic>? ?? [])
+        final allStops = (data['stops'] as List<dynamic>? ?? [])
             .map((e) => RouteStop.fromJson(e as Map<String, dynamic>))
+            .toList();
+        final routeStops = allStops
             .where((s) => s.routeId == trip.routeId)
             .toList()
           ..sort((a, b) => a.stopOrder.compareTo(b.stopOrder));
@@ -808,11 +1435,17 @@ class _TripDetailScreenState extends ConsumerState<_TripDetailScreen> {
             actions: [
               PopupMenuButton<String>(
                 icon: const Icon(Icons.more_vert, color: Colors.white),
-                onSelected: (v) {
+                onSelected: (v) async {
                   if (v == 'edit_trip') {
                     _editTripDialog(trip, buses);
                   } else if (v == 'edit_route' && route != null) {
                     _editRouteDialog(route);
+                  } else if (v == 'delete_trip') {
+                    final deleted = await _deleteTripConfirm(context, ref, trip);
+                    if (deleted && context.mounted) {
+                      ref.invalidate(fleetOverviewProvider);
+                      Navigator.of(context).pop();
+                    }
                   } else if (v == 'delete_route' && route != null) {
                     _deleteRouteConfirm(route);
                   }
@@ -821,8 +1454,12 @@ class _TripDetailScreenState extends ConsumerState<_TripDetailScreen> {
                   PopupMenuItem(value: 'edit_trip', child: Text('Edit Trip & Bus')),
                   PopupMenuItem(value: 'edit_route', child: Text('Edit Route')),
                   PopupMenuItem(
+                    value: 'delete_trip',
+                    child: Text('Delete This Trip', style: TextStyle(color: AppColors.danger)),
+                  ),
+                  PopupMenuItem(
                     value: 'delete_route',
-                    child: Text('Delete Route', style: TextStyle(color: AppColors.danger)),
+                    child: Text('Delete Entire Route', style: TextStyle(color: AppColors.danger)),
                   ),
                 ],
               ),
@@ -830,7 +1467,7 @@ class _TripDetailScreenState extends ConsumerState<_TripDetailScreen> {
           ),
           body: Column(
             children: [
-              // Compact pill action bar (like Where-Is-My-Train header)
+              // Clean action bar (no duplicates)
               Container(
                 width: double.infinity,
                 color: AppColors.primary,
@@ -840,299 +1477,299 @@ class _TripDetailScreenState extends ConsumerState<_TripDetailScreen> {
                   child: Row(
                     children: [
                       _pillButton(
-                        icon: Icons.directions_bus,
-                        label: trip.busCode ?? 'Bus TBD',
-                        filled: true,
-                        onTap: () => _editTripDialog(trip, buses),
-                      ),
-                      const SizedBox(width: 8),
-                      _pillButton(
                         icon: Icons.add_location_alt_outlined,
                         label: 'Add Stop',
-                        onTap: () => _openAddStopsFromFormSheet(trip.routeId),
+                        filled: true,
+                        onTap: () async {
+                          final added = await _showAddStopDialog(
+                            context,
+                            ref,
+                            routes: routes,
+                            allStops: allStops,
+                            fixedRouteId: trip.routeId,
+                          );
+                          if (added && context.mounted) {
+                            ref.invalidate(fleetOverviewProvider);
+                            showAppSnack(context, 'Stop added to route!');
+                          }
+                        },
                       ),
                       const SizedBox(width: 8),
                       _pillButton(
-                        icon: Icons.schedule,
+                        icon: _reordering ? Icons.close : Icons.swap_vert,
+                        label: _reordering ? 'Cancel Reorder' : 'Reorder',
+                        onTap: () => setState(() {
+                          if (_reordering) {
+                            _reordering = false;
+                            _draftStops = [];
+                          } else {
+                            _reordering = true;
+                            _draftStops = List<RouteStop>.from(routeStops);
+                          }
+                        }),
+                      ),
+                      const SizedBox(width: 8),
+                      _pillButton(
+                        icon: Icons.edit_outlined,
                         label: 'Edit Trip',
                         onTap: () => _editTripDialog(trip, buses),
                       ),
-                      if (route != null) ...[
-                        const SizedBox(width: 8),
-                        _pillButton(
-                          icon: Icons.edit_outlined,
-                          label: 'Edit Route',
-                          onTap: () => _editRouteDialog(route),
-                        ),
-                        const SizedBox(width: 8),
-                        _pillButton(
-                          icon: Icons.delete_outline,
-                          label: 'Delete Route',
-                          onTap: () => _deleteRouteConfirm(route),
-                        ),
-                      ],
                     ],
                   ),
                 ),
               ),
-              // Dark column header strip: Pickup | Route Info | Drop
               Container(
                 width: double.infinity,
                 color: const Color(0xFF1F2933),
                 padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-                child: Row(
-                  children: [
-                    const SizedBox(
-                      width: 72,
-                      child: Text(
-                        'Pickup',
-                        style: TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w600),
-                      ),
-                    ),
-                    Expanded(
-                      child: Text(
-                        '${route?['route_code'] ?? ''} · ${routeStops.length} Stops',
+                child: _reordering
+                    ? const Text(
+                        'Drag stops using ≡ to reorder — codes auto-update to A, B, C...',
                         textAlign: TextAlign.center,
-                        style: const TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w700),
-                      ),
-                    ),
-                    const SizedBox(
-                      width: 72,
-                      child: Text(
-                        'Drop',
-                        textAlign: TextAlign.right,
                         style: TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w600),
+                      )
+                    : Row(
+                        children: [
+                          const SizedBox(
+                            width: 72,
+                            child: Text(
+                              'Pickup',
+                              style: TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                          Expanded(
+                            child: Text(
+                              '${route?['route_code'] ?? ''} · ${routeStops.length} Stops',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                          const SizedBox(
+                            width: 72,
+                            child: Text(
+                              'Drop',
+                              textAlign: TextAlign.right,
+                              style: TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                  ],
-                ),
               ),
-              // Continuous vertical route timeline
               Expanded(
                 child: routeStops.isEmpty
                     ? const EmptyState(
                         icon: Icons.alt_route,
                         title: 'No stops on this route',
-                        message: 'New stops submitted via the Admission Form will appear here automatically.',
+                        message: 'Tap "Add Stop" above to add stops directly to this route.',
                       )
-                    : RefreshIndicator(
-                        onRefresh: () async => ref.invalidate(fleetOverviewProvider),
-                        child: ListView.builder(
-                          padding: const EdgeInsets.symmetric(vertical: 4),
-                          itemCount: routeStops.length,
-                          itemBuilder: (_, idx) {
-                            final s = routeStops[idx];
-                            final eta = _effectiveEta(stopTimesMap, s.id);
-                            final isFirst = idx == 0;
-                            final isLast = idx == routeStops.length - 1;
-                            final modified = _editedTimes.containsKey(s.id);
-
-                            final pickupLabel = eta.pickup.isNotEmpty
-                                ? Formatters.time12h('${eta.pickup}:00')
-                                : (isFirst ? 'Start' : 'Set time');
-                            final dropLabel = eta.drop.isNotEmpty
-                                ? Formatters.time12h('${eta.drop}:00')
-                                : (isLast ? 'End' : 'Set time');
-
-                            return IntrinsicHeight(
-                              child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  // Left Pickup ETA (tap to edit)
-                                  SizedBox(
-                                    width: 82,
-                                    child: InkWell(
-                                      onTap: () async {
-                                        final picked = await _pickTimeHhMm(context, eta.pickup);
-                                        if (picked != null) {
-                                          setState(() {
-                                            _editedTimes[s.id] = (pickup: picked, drop: eta.drop);
-                                          });
-                                        }
-                                      },
-                                      child: Padding(
-                                        padding: const EdgeInsets.fromLTRB(10, 14, 4, 14),
-                                        child: Column(
-                                          crossAxisAlignment: CrossAxisAlignment.start,
-                                          mainAxisAlignment: MainAxisAlignment.center,
-                                          children: [
-                                            Text(
-                                              pickupLabel,
-                                              style: TextStyle(
-                                                fontSize: 12.5,
-                                                fontWeight: FontWeight.w700,
-                                                color: modified
-                                                    ? AppColors.accent
-                                                    : (eta.pickup.isEmpty ? AppColors.textSecondary : AppColors.textPrimary),
-                                              ),
-                                            ),
-                                            if (modified)
-                                              const Text(
-                                                'Edited',
-                                                style: TextStyle(fontSize: 10, color: AppColors.accent, fontWeight: FontWeight.w700),
-                                              ),
-                                          ],
-                                        ),
+                    : _reordering
+                        ? ReorderableListView.builder(
+                            padding: const EdgeInsets.fromLTRB(12, 10, 12, 16),
+                            itemCount: _draftStops.length,
+                            onReorderItem: (oldIdx, newIdx) {
+                              setState(() {
+                                final item = _draftStops.removeAt(oldIdx);
+                                _draftStops.insert(newIdx, item);
+                              });
+                            },
+                            itemBuilder: (_, idx) {
+                              final s = _draftStops[idx];
+                              final newCode = _indexToStopCode(idx);
+                              final baseName = _stripStopCodePrefix(s.formOptionLabel);
+                              return Card(
+                                key: ValueKey('reorder_stop_${s.id}'),
+                                margin: const EdgeInsets.only(bottom: 8),
+                                child: ListTile(
+                                  leading: CircleAvatar(
+                                    backgroundColor: AppColors.cream,
+                                    child: Text(
+                                      newCode,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w800,
+                                        color: AppColors.primaryDark,
                                       ),
                                     ),
                                   ),
-                                  // Center thick vertical track + dot node
-                                  SizedBox(
-                                    width: 28,
-                                    child: Stack(
-                                      alignment: Alignment.center,
+                                  title: Text(
+                                    '$newCode. $baseName',
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w700,
+                                      fontSize: 14,
+                                    ),
+                                  ),
+                                  subtitle: Text(
+                                    'Was: ${s.formOptionLabel}',
+                                    style: const TextStyle(fontSize: 11.5),
+                                  ),
+                                  trailing: const Icon(Icons.drag_handle, color: AppColors.primary),
+                                ),
+                              );
+                            },
+                          )
+                        : RefreshIndicator(
+                            onRefresh: () async => ref.invalidate(fleetOverviewProvider),
+                            child: ListView.builder(
+                              padding: const EdgeInsets.symmetric(vertical: 4),
+                              itemCount: routeStops.length,
+                              itemBuilder: (_, idx) {
+                                final s = routeStops[idx];
+                                final eta = _effectiveEta(stopTimesMap, s.id);
+                                final isFirst = idx == 0;
+                                final isLast = idx == routeStops.length - 1;
+                                final modified = _editedTimes.containsKey(s.id);
+
+                                final pickupLabel = eta.pickup.isNotEmpty
+                                    ? Formatters.time12h('${eta.pickup}:00')
+                                    : (isFirst ? 'Start' : 'Set time');
+                                final dropLabel = eta.drop.isNotEmpty
+                                    ? Formatters.time12h('${eta.drop}:00')
+                                    : (isLast ? 'End' : 'Set time');
+
+                                return CustomPaint(
+                                  painter: _RouteStopRowTrackPainter(
+                                    trackX: 96,
+                                    isFirst: isFirst,
+                                    isLast: isLast,
+                                    modified: modified,
+                                  ),
+                                  child: ConstrainedBox(
+                                    constraints: const BoxConstraints(minHeight: 74),
+                                    child: Row(
+                                      crossAxisAlignment: CrossAxisAlignment.center,
                                       children: [
-                                        Column(
-                                          children: [
-                                            Expanded(
-                                              child: Container(
-                                                width: 9,
-                                                color: isFirst ? Colors.transparent : const Color(0xFF9AC8CF),
+                                        SizedBox(
+                                          width: 82,
+                                          child: InkWell(
+                                            onTap: () async {
+                                              final picked = await _pickTimeHhMm(context, eta.pickup);
+                                              if (picked != null && mounted) {
+                                                setState(() {
+                                                  _editedTimes[s.id] = (pickup: picked, drop: eta.drop);
+                                                });
+                                              }
+                                            },
+                                            child: Padding(
+                                              padding: const EdgeInsets.fromLTRB(10, 14, 4, 14),
+                                              child: Column(
+                                                crossAxisAlignment: CrossAxisAlignment.start,
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Text(
+                                                    pickupLabel,
+                                                    style: TextStyle(
+                                                      fontSize: 12.5,
+                                                      fontWeight: FontWeight.w700,
+                                                      color: modified
+                                                          ? AppColors.accent
+                                                          : (eta.pickup.isEmpty ? AppColors.textSecondary : AppColors.textPrimary),
+                                                    ),
+                                                  ),
+                                                  if (modified)
+                                                    const Text(
+                                                      'Edited',
+                                                      style: TextStyle(fontSize: 10, color: AppColors.accent, fontWeight: FontWeight.w700),
+                                                    ),
+                                                ],
                                               ),
                                             ),
-                                            Expanded(
-                                              child: Container(
-                                                width: 9,
-                                                color: isLast ? Colors.transparent : const Color(0xFF9AC8CF),
-                                              ),
-                                            ),
-                                          ],
+                                          ),
                                         ),
-                                        Container(
-                                          width: modified ? 14 : 11,
-                                          height: modified ? 14 : 11,
-                                          decoration: BoxDecoration(
-                                            color: modified ? AppColors.accent : AppColors.primary,
-                                            shape: BoxShape.circle,
-                                            border: Border.all(color: Colors.white, width: 1.5),
+                                        const SizedBox(width: 28),
+                                        Expanded(
+                                          child: Container(
+                                            decoration: BoxDecoration(
+                                              border: Border(
+                                                bottom: BorderSide(
+                                                  color: isLast ? Colors.transparent : const Color(0xFFE3E8EE),
+                                                  width: 0.9,
+                                                ),
+                                              ),
+                                            ),
+                                            padding: const EdgeInsets.fromLTRB(8, 12, 2, 12),
+                                            child: Row(
+                                              children: [
+                                                Expanded(
+                                                  child: InkWell(
+                                                    borderRadius: BorderRadius.circular(8),
+                                                    onTap: () => _editStopDialog(s, routeStops),
+                                                    child: Padding(
+                                                      padding: const EdgeInsets.symmetric(vertical: 2),
+                                                      child: Column(
+                                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                                        mainAxisSize: MainAxisSize.min,
+                                                        children: [
+                                                          Text(
+                                                            s.formOptionLabel,
+                                                            style: const TextStyle(
+                                                              fontSize: 14,
+                                                              fontWeight: FontWeight.w700,
+                                                              color: Color(0xFF1F2933),
+                                                            ),
+                                                          ),
+                                                          const SizedBox(height: 3),
+                                                          Text(
+                                                            'Stop #${s.stopOrder} · Tap to edit',
+                                                            style: const TextStyle(
+                                                              fontSize: 11.5,
+                                                              color: AppColors.textSecondary,
+                                                            ),
+                                                          ),
+                                                        ],
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                                IconButton(
+                                                  visualDensity: VisualDensity.compact,
+                                                  tooltip: 'Delete stop',
+                                                  icon: const Icon(Icons.delete_outline, size: 18, color: AppColors.danger),
+                                                  onPressed: () async {
+                                                    final deleted = await _deleteOrReassignStop(context, ref, s, routeStops);
+                                                    if (deleted) {
+                                                      _editedTimes.remove(s.id);
+                                                      ref.invalidate(fleetOverviewProvider);
+                                                    }
+                                                  },
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                        SizedBox(
+                                          width: 78,
+                                          child: InkWell(
+                                            onTap: () async {
+                                              final picked = await _pickTimeHhMm(context, eta.drop);
+                                              if (picked != null && mounted) {
+                                                setState(() {
+                                                  _editedTimes[s.id] = (pickup: eta.pickup, drop: picked);
+                                                });
+                                              }
+                                            },
+                                            child: Padding(
+                                              padding: const EdgeInsets.fromLTRB(4, 14, 10, 14),
+                                              child: Text(
+                                                dropLabel,
+                                                textAlign: TextAlign.right,
+                                                style: TextStyle(
+                                                  fontSize: 12.5,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: modified
+                                                      ? AppColors.danger
+                                                      : (eta.drop.isEmpty ? AppColors.textSecondary : AppColors.textPrimary),
+                                                ),
+                                              ),
+                                            ),
                                           ),
                                         ),
                                       ],
                                     ),
                                   ),
-                                  // Middle Stop name + compact Platform-style edit chip + delete
-                                  Expanded(
-                                    child: Container(
-                                      decoration: BoxDecoration(
-                                        border: Border(
-                                          bottom: BorderSide(
-                                            color: isLast ? Colors.transparent : const Color(0xFFE3E8EE),
-                                            width: 0.9,
-                                          ),
-                                        ),
-                                      ),
-                                      padding: const EdgeInsets.fromLTRB(8, 13, 2, 13),
-                                      child: Row(
-                                        children: [
-                                          Expanded(
-                                            child: Column(
-                                              crossAxisAlignment: CrossAxisAlignment.start,
-                                              mainAxisAlignment: MainAxisAlignment.center,
-                                              children: [
-                                                Text(
-                                                  s.formOptionLabel,
-                                                  style: const TextStyle(
-                                                    fontSize: 14,
-                                                    fontWeight: FontWeight.w700,
-                                                    color: Color(0xFF1F2933),
-                                                  ),
-                                                ),
-                                                const SizedBox(height: 4),
-                                                Wrap(
-                                                  spacing: 6,
-                                                  crossAxisAlignment: WrapCrossAlignment.center,
-                                                  children: [
-                                                    Text(
-                                                      'Stop #${s.stopOrder} · ${Formatters.money(s.defaultMonthlyFee, decimals: false)}',
-                                                      style: const TextStyle(
-                                                        fontSize: 11.5,
-                                                        color: AppColors.textSecondary,
-                                                      ),
-                                                    ),
-                                                    InkWell(
-                                                      borderRadius: BorderRadius.circular(6),
-                                                      onTap: () => _editStopDialog(s),
-                                                      child: Container(
-                                                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                                        decoration: BoxDecoration(
-                                                          color: Colors.white,
-                                                          borderRadius: BorderRadius.circular(6),
-                                                          border: Border.all(color: const Color(0xFFCBD5E1)),
-                                                        ),
-                                                        child: Row(
-                                                          mainAxisSize: MainAxisSize.min,
-                                                          children: [
-                                                            Text(
-                                                              s.stopCode,
-                                                              style: const TextStyle(
-                                                                fontSize: 11,
-                                                                fontWeight: FontWeight.w700,
-                                                                color: AppColors.primaryDark,
-                                                              ),
-                                                            ),
-                                                            const SizedBox(width: 3),
-                                                            const Icon(Icons.edit, size: 11, color: AppColors.primary),
-                                                          ],
-                                                        ),
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                          IconButton(
-                                            visualDensity: VisualDensity.compact,
-                                            tooltip: 'Delete stop',
-                                            icon: const Icon(Icons.delete_outline, size: 18, color: AppColors.danger),
-                                            onPressed: () => _deleteStopConfirm(s),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                  // Right Drop ETA (tap to edit)
-                                  SizedBox(
-                                    width: 78,
-                                    child: InkWell(
-                                      onTap: () async {
-                                        final picked = await _pickTimeHhMm(context, eta.drop);
-                                        if (picked != null) {
-                                          setState(() {
-                                            _editedTimes[s.id] = (pickup: eta.pickup, drop: picked);
-                                          });
-                                        }
-                                      },
-                                      child: Padding(
-                                        padding: const EdgeInsets.fromLTRB(4, 14, 10, 14),
-                                        child: Column(
-                                          crossAxisAlignment: CrossAxisAlignment.end,
-                                          mainAxisAlignment: MainAxisAlignment.center,
-                                          children: [
-                                            Text(
-                                              dropLabel,
-                                              textAlign: TextAlign.right,
-                                              style: TextStyle(
-                                                fontSize: 12.5,
-                                                fontWeight: FontWeight.w700,
-                                                color: modified
-                                                    ? AppColors.danger
-                                                    : (eta.drop.isEmpty ? AppColors.textSecondary : AppColors.textPrimary),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            );
-                          },
-                        ),
-                      ),
+                                );
+                              },
+                            ),
+                          ),
               ),
-              // Clean white footer bar (like Where-Is-My-Train bottom sheet)
               Container(
                 width: double.infinity,
                 decoration: BoxDecoration(
@@ -1149,56 +1786,117 @@ class _TripDetailScreenState extends ConsumerState<_TripDetailScreen> {
                   top: false,
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
+                    child: _reordering
+                        ? Row(
                             children: [
-                              Text(
-                                hasChanges
-                                    ? '${_editedTimes.length} timing change(s) unsaved'
-                                    : '${trip.tripName} · ${trip.assignedCount}/${trip.effectiveCapacity ?? "∞"} seats',
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w800,
-                                  fontSize: 14,
-                                  color: hasChanges ? AppColors.danger : AppColors.primaryDark,
+                              Expanded(
+                                child: InkWell(
+                                  onTap: () => setState(() => _notifyOnReorder = !_notifyOnReorder),
+                                  child: Row(
+                                    children: [
+                                      Checkbox(
+                                        value: _notifyOnReorder,
+                                        visualDensity: VisualDensity.compact,
+                                        onChanged: (v) => setState(() => _notifyOnReorder = v ?? true),
+                                      ),
+                                      const Expanded(
+                                        child: Text(
+                                          'Notify affected students',
+                                          style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                                 ),
                               ),
-                              Text(
-                                'Bus: ${trip.busCode ?? "Unassigned"} · Driver: ${trip.driverName ?? "—"}',
-                                style: const TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
-                                overflow: TextOverflow.ellipsis,
+                              ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(backgroundColor: AppColors.success),
+                                onPressed: _savingOrder ? null : () => _saveReorderedStops(trip.routeId),
+                                icon: _savingOrder
+                                    ? const SizedBox(
+                                        width: 16,
+                                        height: 16,
+                                        child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                                      )
+                                    : const Icon(Icons.check, size: 17),
+                                label: Text(_savingOrder ? 'Saving...' : 'Save Order'),
                               ),
                             ],
-                          ),
-                        ),
-                        if (hasChanges)
-                          ElevatedButton.icon(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: AppColors.success,
-                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                            ),
-                            onPressed: _savingTimes ? null : () => _saveStopTimings(routeStops, stopTimesMap),
-                            icon: _savingTimes
-                                ? const SizedBox(
-                                    width: 16,
-                                    height: 16,
-                                    child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-                                  )
-                                : const Icon(Icons.save, size: 17),
-                            label: const Text('Save'),
                           )
-                        else
-                          IconButton.filled(
-                            style: IconButton.styleFrom(backgroundColor: AppColors.primary),
-                            tooltip: 'Refresh route & timings',
-                            onPressed: () => ref.invalidate(fleetOverviewProvider),
-                            icon: const Icon(Icons.refresh, color: Colors.white),
+                        : Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      hasChanges
+                                          ? '${_editedTimes.length} timing change(s) unsaved'
+                                          : '${trip.tripName} · ${trip.assignedCount}/${trip.effectiveCapacity ?? "∞"} seats',
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.w800,
+                                        fontSize: 14,
+                                        color: hasChanges ? AppColors.danger : AppColors.primaryDark,
+                                      ),
+                                    ),
+                                    if (hasChanges)
+                                      InkWell(
+                                        onTap: () => setState(() => _notifyOnTimeSave = !_notifyOnTimeSave),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            SizedBox(
+                                              width: 22,
+                                              height: 22,
+                                              child: Checkbox(
+                                                value: _notifyOnTimeSave,
+                                                visualDensity: VisualDensity.compact,
+                                                onChanged: (v) => setState(() => _notifyOnTimeSave = v ?? true),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 4),
+                                            const Text(
+                                              'Notify affected students',
+                                              style: TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
+                                            ),
+                                          ],
+                                        ),
+                                      )
+                                    else
+                                      Text(
+                                        'Bus: ${trip.busCode ?? "Unassigned"} · Driver: ${trip.driverName ?? "—"}',
+                                        style: const TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                  ],
+                                ),
+                              ),
+                              if (hasChanges)
+                                ElevatedButton.icon(
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: AppColors.success,
+                                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                                  ),
+                                  onPressed: _savingTimes ? null : () => _saveStopTimings(routeStops, stopTimesMap),
+                                  icon: _savingTimes
+                                      ? const SizedBox(
+                                          width: 16,
+                                          height: 16,
+                                          child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                                        )
+                                      : const Icon(Icons.save, size: 17),
+                                  label: const Text('Save'),
+                                )
+                              else
+                                IconButton.filled(
+                                  style: IconButton.styleFrom(backgroundColor: AppColors.primary),
+                                  tooltip: 'Refresh route & timings',
+                                  onPressed: () => ref.invalidate(fleetOverviewProvider),
+                                  icon: const Icon(Icons.refresh, color: Colors.white),
+                                ),
+                            ],
                           ),
-                      ],
-                    ),
                   ),
                 ),
               ),
@@ -1210,227 +1908,51 @@ class _TripDetailScreenState extends ConsumerState<_TripDetailScreen> {
   }
 }
 
-class _AddStopsFromFormSheet extends ConsumerStatefulWidget {
-  final int routeId;
-  const _AddStopsFromFormSheet({required this.routeId});
+class _RouteStopRowTrackPainter extends CustomPainter {
+  final double trackX;
+  final bool isFirst;
+  final bool isLast;
+  final bool modified;
+
+  const _RouteStopRowTrackPainter({
+    required this.trackX,
+    required this.isFirst,
+    required this.isLast,
+    required this.modified,
+  });
 
   @override
-  ConsumerState<_AddStopsFromFormSheet> createState() =>
-      _AddStopsFromFormSheetState();
-}
+  void paint(Canvas canvas, Size size) {
+    final midY = size.height / 2;
+    final linePaint = Paint()
+      ..color = const Color(0xFF9AC8CF)
+      ..strokeWidth = 9
+      ..strokeCap = StrokeCap.butt;
 
-class _AddStopsFromFormSheetState extends ConsumerState<_AddStopsFromFormSheet> {
-  bool _loading = true;
-  bool _saving = false;
-  String? _error;
-  List<Map<String, dynamic>> _available = [];
-  final Set<String> _selectedLabels = {};
-
-  @override
-  void initState() {
-    super.initState();
-    _load();
-  }
-
-  Future<void> _load() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
-    try {
-      final data = await ref
-          .read(apiClientProvider)
-          .get('/admin/routes/${widget.routeId}/available-stops')
-          as Map<String, dynamic>;
-      _available = (data['items'] as List<dynamic>? ?? [])
-          .cast<Map<String, dynamic>>();
-    } catch (e) {
-      _error = e.toString();
-    } finally {
-      if (mounted) setState(() => _loading = false);
+    if (!isFirst) {
+      canvas.drawLine(Offset(trackX, 0), Offset(trackX, midY), linePaint);
     }
-  }
-
-  Future<void> _saveSelected() async {
-    if (_selectedLabels.isEmpty) return;
-    setState(() => _saving = true);
-    try {
-      final res = await ref.read(apiClientProvider).post(
-        '/admin/routes/${widget.routeId}/stops/bulk',
-        data: {'form_option_labels': _selectedLabels.toList()},
-      ) as Map<String, dynamic>;
-      final added = (res['added'] as num?)?.toInt() ?? _selectedLabels.length;
-      if (mounted) Navigator.pop(context, added);
-    } catch (e) {
-      if (mounted) showAppSnack(context, e.toString(), isError: true);
-    } finally {
-      if (mounted) setState(() => _saving = false);
+    if (!isLast) {
+      canvas.drawLine(Offset(trackX, midY), Offset(trackX, size.height), linePaint);
     }
+
+    final radius = modified ? 7.0 : 5.5;
+    final dotPaint = Paint()..color = modified ? AppColors.accent : AppColors.primary;
+    final ringPaint = Paint()
+      ..color = Colors.white
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5;
+
+    canvas.drawCircle(Offset(trackX, midY), radius, dotPaint);
+    canvas.drawCircle(Offset(trackX, midY), radius, ringPaint);
   }
 
   @override
-  Widget build(BuildContext context) {
-    return SafeArea(
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxHeight: MediaQuery.of(context).size.height * 0.78,
-        ),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text(
-                'Add Stops from Admission Form',
-                style: TextStyle(
-                  fontSize: 17.5,
-                  fontWeight: FontWeight.w800,
-                  color: AppColors.primaryDark,
-                ),
-              ),
-              const SizedBox(height: 3),
-              const Text(
-                'Select stops using checkboxes. Manual typing is disabled because stops come from the Admission Form.',
-                style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
-              ),
-              const SizedBox(height: 10),
-              if (!_loading && _error == null && _available.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: Row(
-                    children: [
-                      ActionChip(
-                        label: const Text('Select All', style: TextStyle(fontSize: 12)),
-                        onPressed: () => setState(() {
-                          for (final item in _available) {
-                            final lbl = item['form_option_label']?.toString() ?? '';
-                            if (lbl.isNotEmpty) _selectedLabels.add(lbl);
-                          }
-                        }),
-                      ),
-                      const SizedBox(width: 8),
-                      ActionChip(
-                        label: const Text('Clear', style: TextStyle(fontSize: 12)),
-                        onPressed: () => setState(() => _selectedLabels.clear()),
-                      ),
-                      const Spacer(),
-                      Text(
-                        '${_selectedLabels.length} selected',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: AppColors.primary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              Flexible(
-                child: _loading
-                    ? const Padding(
-                        padding: EdgeInsets.all(28),
-                        child: Center(child: CircularProgressIndicator()),
-                      )
-                    : _error != null
-                        ? ErrorState(message: _error!, onRetry: _load)
-                        : _available.isEmpty
-                            ? const EmptyState(
-                                icon: Icons.check_circle_outline,
-                                title: 'All Admission Form stops already added',
-                                message: 'Every stop from the VR Travels Admission Form is already on this route.',
-                              )
-                            : Container(
-                                decoration: BoxDecoration(
-                                  color: AppColors.canvas,
-                                  borderRadius: BorderRadius.circular(12),
-                                  border: Border.all(color: AppColors.border),
-                                ),
-                                child: ListView.separated(
-                                  shrinkWrap: true,
-                                  itemCount: _available.length,
-                                  separatorBuilder: (_, _) => const Divider(height: 1),
-                                  itemBuilder: (_, idx) {
-                                    final item = _available[idx];
-                                    final label = item['form_option_label']?.toString() ?? '';
-                                    final code = item['stop_code']?.toString() ?? '';
-                                    final display = item['display_name']?.toString() ?? '';
-                                    final checked = _selectedLabels.contains(label);
-                                    return CheckboxListTile(
-                                      value: checked,
-                                      activeColor: AppColors.primary,
-                                      controlAffinity: ListTileControlAffinity.leading,
-                                      onChanged: (v) => setState(() {
-                                        if (v == true) {
-                                          _selectedLabels.add(label);
-                                        } else {
-                                          _selectedLabels.remove(label);
-                                        }
-                                      }),
-                                      title: Text(
-                                        label,
-                                        style: TextStyle(
-                                          fontWeight: checked ? FontWeight.w800 : FontWeight.w600,
-                                          fontSize: 13.5,
-                                        ),
-                                      ),
-                                      subtitle: Text(
-                                        display,
-                                        style: const TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
-                                      ),
-                                      secondary: CircleAvatar(
-                                        radius: 14,
-                                        backgroundColor: AppColors.cream,
-                                        child: Text(
-                                          code,
-                                          style: const TextStyle(
-                                            fontSize: 11,
-                                            fontWeight: FontWeight.w800,
-                                            color: AppColors.primaryDark,
-                                          ),
-                                        ),
-                                      ),
-                                    );
-                                  },
-                                ),
-                              ),
-              ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton(
-                      onPressed: () => Navigator.pop(context),
-                      child: const Text('Cancel'),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    flex: 2,
-                    child: ElevatedButton.icon(
-                      onPressed: (_saving || _selectedLabels.isEmpty) ? null : _saveSelected,
-                      icon: _saving
-                          ? const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-                            )
-                          : const Icon(Icons.add_location_alt),
-                      label: Text(
-                        _saving
-                            ? 'Adding...'
-                            : 'Add ${_selectedLabels.length} Stop(s)',
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
+  bool shouldRepaint(covariant _RouteStopRowTrackPainter old) =>
+      old.trackX != trackX ||
+      old.isFirst != isFirst ||
+      old.isLast != isLast ||
+      old.modified != modified;
 }
 
 class _StopsTab extends ConsumerStatefulWidget {
@@ -1450,6 +1972,10 @@ class _StopsTab extends ConsumerStatefulWidget {
 
 class _StopsTabState extends ConsumerState<_StopsTab> {
   int? _selectedTripId;
+  bool _reordering = false;
+  bool _savingOrder = false;
+  bool _notifyOnReorder = true;
+  List<RouteStop> _draftStops = [];
 
   List<RouteStop> get stops => widget.stops;
   List<Map<String, dynamic>> get routes => widget.routes;
@@ -1470,72 +1996,110 @@ class _StopsTabState extends ConsumerState<_StopsTab> {
   Future<void> _editStop(BuildContext context, RouteStop s, AppL10n l10n) async {
     final labelCtrl = TextEditingController(text: s.formOptionLabel);
     final nameCtrl = TextEditingController(text: s.displayName);
-    await showDialog<void>(
+    bool notifyStudents = true;
+    bool saving = false;
+
+    final saved = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('${l10n.tr('edit_stop')} ${s.stopCode}'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: labelCtrl,
-              decoration: const InputDecoration(labelText: 'Form Label'),
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => PopScope(
+          canPop: !saving,
+          child: AlertDialog(
+            title: Text('${l10n.tr('edit_stop')} ${s.stopCode}'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(
+                    controller: labelCtrl,
+                    enabled: !saving,
+                    decoration: const InputDecoration(labelText: 'Stop Label'),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: nameCtrl,
+                    enabled: !saving,
+                    decoration: const InputDecoration(labelText: 'Display Name'),
+                  ),
+                  const SizedBox(height: 8),
+                  SwitchListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    value: notifyStudents,
+                    title: const Text(
+                      'Notify affected students',
+                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                    ),
+                    onChanged: saving ? null : (v) => setS(() => notifyStudents = v),
+                  ),
+                ],
+              ),
             ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: nameCtrl,
-              decoration: const InputDecoration(labelText: 'Display Name'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: Text(l10n.tr('cancel'))),
-          ElevatedButton(
-            onPressed: () async {
-              try {
-                await ref.read(apiClientProvider).patch('/admin/stops/${s.id}', data: {
-                  'form_option_label': labelCtrl.text.trim(),
-                  'display_name': nameCtrl.text.trim(),
-                });
-                ref.invalidate(fleetOverviewProvider);
-                if (ctx.mounted) Navigator.pop(ctx);
-              } catch (e) {
-                if (ctx.mounted) showAppSnack(ctx, e.toString(), isError: true);
-              }
-            },
-            child: Text(l10n.tr('update')),
+            actions: [
+              TextButton(
+                onPressed: saving ? null : () => Navigator.pop(ctx, false),
+                child: Text(l10n.tr('cancel')),
+              ),
+              ElevatedButton(
+                onPressed: saving
+                    ? null
+                    : () async {
+                        setS(() => saving = true);
+                        try {
+                          await ref.read(apiClientProvider).patch('/admin/stops/${s.id}', data: {
+                            'form_option_label': labelCtrl.text.trim(),
+                            'display_name': nameCtrl.text.trim(),
+                            'notify_students': notifyStudents,
+                          });
+                          if (ctx.mounted) Navigator.pop(ctx, true);
+                        } catch (e) {
+                          if (ctx.mounted) {
+                            setS(() => saving = false);
+                            showAppSnack(ctx, e.toString(), isError: true);
+                          }
+                        }
+                      },
+                child: Text(saving ? '...' : l10n.tr('update')),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
+    if (saved == true) {
+      ref.invalidate(fleetOverviewProvider);
+      if (context.mounted) showAppSnack(context, 'Stop updated');
+    }
   }
 
-  Future<void> _deleteStop(BuildContext context, RouteStop s, AppL10n l10n) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(l10n.tr('delete_stop')),
-        content: Text('Delete "${s.formOptionLabel}"?'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(l10n.tr('cancel'))),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: AppColors.danger),
-            onPressed: () async {
-              try {
-                await ref.read(apiClientProvider).delete('/admin/stops/${s.id}');
-                if (ctx.mounted) Navigator.pop(ctx, true);
-              } catch (e) {
-                if (ctx.mounted) showAppSnack(ctx, e.toString(), isError: true);
-              }
-            },
-            child: Text(l10n.tr('delete')),
-          ),
-        ],
-      ),
-    );
-    if (ok == true) {
+  Future<void> _saveOrder(int routeId) async {
+    if (_draftStops.isEmpty) return;
+    setState(() => _savingOrder = true);
+    try {
+      final res = await ref.read(apiClientProvider).put(
+        '/admin/routes/$routeId/stops/reorder',
+        data: {
+          'stop_ids': _draftStops.map((s) => s.id).toList(),
+          'notify_students': _notifyOnReorder,
+        },
+      ) as Map<String, dynamic>?;
+      _reordering = false;
+      _draftStops = [];
       ref.invalidate(fleetOverviewProvider);
-      if (context.mounted) showAppSnack(context, 'Stop deleted');
+      if (mounted) {
+        final n = (res?['notified'] as num?)?.toInt() ?? 0;
+        showAppSnack(
+          context,
+          n > 0
+              ? 'Stops reordered (A, B, C...) · $n student(s) notified!'
+              : 'Stops reordered (A, B, C...)!',
+        );
+      }
+    } catch (e) {
+      if (mounted) showAppSnack(context, e.toString(), isError: true);
+    } finally {
+      if (mounted) setState(() => _savingOrder = false);
     }
   }
 
@@ -1557,165 +2121,6 @@ class _StopsTabState extends ConsumerState<_StopsTab> {
     return l10n.tr('no_timings');
   }
 
-  String _suggestNextCode(int routeId) {
-    final used = stops
-        .where((s) => s.routeId == routeId)
-        .map((s) => s.stopCode.toUpperCase())
-        .toSet();
-    for (int i = 65; i <= 90; i++) {
-      final letter = String.fromCharCode(i);
-      if (!used.contains(letter)) return letter;
-    }
-    return 'S${stops.where((s) => s.routeId == routeId).length + 1}';
-  }
-
-  int _suggestNextOrder(int routeId) {
-    final routeStops = stops.where((s) => s.routeId == routeId);
-    if (routeStops.isEmpty) return 1;
-    return routeStops.map((s) => s.stopOrder).reduce((a, b) => a > b ? a : b) + 1;
-  }
-
-  Future<void> _addStopDialog(BuildContext context, AppL10n l10n) async {
-    if (routes.isEmpty) {
-      showAppSnack(context, 'Create a form or route first before adding stops.', isError: true);
-      return;
-    }
-
-    final activeTrip = _selectedTrip;
-    int selectedRouteId = activeTrip != null
-        ? (activeTrip['route_id'] as num).toInt()
-        : (routes.first['id'] as num).toInt();
-    final codeCtrl = TextEditingController(text: _suggestNextCode(selectedRouteId));
-    final labelCtrl = TextEditingController();
-    final nameCtrl = TextEditingController();
-    final orderCtrl = TextEditingController(text: '${_suggestNextOrder(selectedRouteId)}');
-    final feeCtrl = TextEditingController(text: '1500');
-
-    final added = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setS) => AlertDialog(
-          title: Text(l10n.tr('add_stop')),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                DropdownButtonFormField<int>(
-                  initialValue: routes.any((r) => (r['id'] as num).toInt() == selectedRouteId)
-                      ? selectedRouteId
-                      : (routes.first['id'] as num).toInt(),
-                  decoration: const InputDecoration(labelText: 'Route'),
-                  items: routes
-                      .map((r) => DropdownMenuItem(
-                            value: (r['id'] as num).toInt(),
-                            child: Text('${r['route_code']} · ${r['route_name']}', overflow: TextOverflow.ellipsis),
-                          ))
-                      .toList(),
-                  onChanged: (v) {
-                    if (v != null) {
-                      setS(() {
-                        selectedRouteId = v;
-                        codeCtrl.text = _suggestNextCode(v);
-                        orderCtrl.text = '${_suggestNextOrder(v)}';
-                      });
-                    }
-                  },
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: codeCtrl,
-                        textCapitalization: TextCapitalization.characters,
-                        decoration: const InputDecoration(labelText: 'Stop Code', hintText: 'e.g. T'),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: TextField(
-                        controller: orderCtrl,
-                        keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(labelText: 'Stop Order'),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: nameCtrl,
-                  textCapitalization: TextCapitalization.words,
-                  decoration: const InputDecoration(labelText: 'Stop Name', hintText: 'e.g. Station Road'),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: labelCtrl,
-                  textCapitalization: TextCapitalization.characters,
-                  decoration: const InputDecoration(
-                    labelText: 'Admission Form Label (optional)',
-                    hintText: 'Auto: T. STATION ROAD',
-                  ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: feeCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                  decoration: const InputDecoration(labelText: 'Default Monthly Fee (₹)'),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(l10n.tr('cancel'))),
-            ElevatedButton(
-              onPressed: () async {
-                final code = codeCtrl.text.trim().toUpperCase();
-                final rawName = nameCtrl.text.trim();
-                final rawLabel = labelCtrl.text.trim();
-                final finalLabel = rawLabel.isNotEmpty
-                    ? rawLabel
-                    : (rawName.isNotEmpty ? '$code. ${rawName.toUpperCase()}' : '');
-                final finalDisplay = rawName.isNotEmpty
-                    ? rawName
-                    : finalLabel.replaceFirst(RegExp(r'^[A-Z0-9]{1,4}\.\s*'), '');
-
-                if (code.isEmpty || finalLabel.length < 2) {
-                  showAppSnack(ctx, 'Enter Stop Code and Stop Name.', isError: true);
-                  return;
-                }
-
-                try {
-                  await ref.read(apiClientProvider).post(
-                    '/admin/routes/$selectedRouteId/stops',
-                    data: {
-                      'stop_code': code,
-                      'form_option_label': finalLabel,
-                      'display_name': finalDisplay,
-                      'stop_order': int.tryParse(orderCtrl.text.trim()) ?? _suggestNextOrder(selectedRouteId),
-                      'default_monthly_fee': double.tryParse(feeCtrl.text.trim()) ?? 0,
-                    },
-                  );
-                  if (ctx.mounted) Navigator.pop(ctx, true);
-                } catch (e) {
-                  if (ctx.mounted) showAppSnack(ctx, e.toString(), isError: true);
-                }
-              },
-              child: Text(l10n.tr('add_stop')),
-            ),
-          ],
-        ),
-      ),
-    );
-
-    if (added == true) {
-      ref.invalidate(fleetOverviewProvider);
-      if (context.mounted) {
-        showAppSnack(context, l10n.tr('stop_added_synced'));
-      }
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final l10n = AppL10n(ref.watch(appLanguageProvider));
@@ -1729,13 +2134,27 @@ class _StopsTabState extends ConsumerState<_StopsTab> {
 
     return Scaffold(
       backgroundColor: Colors.transparent,
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => _addStopDialog(context, l10n),
-        backgroundColor: AppColors.primary,
-        foregroundColor: Colors.white,
-        icon: const Icon(Icons.add_location_alt_outlined),
-        label: Text(l10n.tr('add_stop')),
-      ),
+      floatingActionButton: _reordering
+          ? null
+          : FloatingActionButton.extended(
+              onPressed: () async {
+                final added = await _showAddStopDialog(
+                  context,
+                  ref,
+                  routes: routes,
+                  allStops: stops,
+                  fixedRouteId: selectedRouteId,
+                );
+                if (added && context.mounted) {
+                  ref.invalidate(fleetOverviewProvider);
+                  showAppSnack(context, 'Stop added to route!');
+                }
+              },
+              backgroundColor: AppColors.primary,
+              foregroundColor: Colors.white,
+              icon: const Icon(Icons.add_location_alt_outlined),
+              label: Text(l10n.tr('add_stop')),
+            ),
       body: Column(
         children: [
           if (rawTrips.isNotEmpty)
@@ -1776,7 +2195,11 @@ class _StopsTabState extends ConsumerState<_StopsTab> {
                                   fontSize: 12.5,
                                 ),
                                 label: Text('${t['trip_name']} ($count)'),
-                                onSelected: (_) => setState(() => _selectedTripId = tid),
+                                onSelected: (_) => setState(() {
+                                  _selectedTripId = tid;
+                                  _reordering = false;
+                                  _draftStops = [];
+                                }),
                               ),
                             );
                           }),
@@ -1787,11 +2210,11 @@ class _StopsTabState extends ConsumerState<_StopsTab> {
                 ],
               ),
             ),
-          if (selectedTrip != null)
+          if (selectedTrip != null && selectedRouteId != null)
             Container(
               width: double.infinity,
               margin: const EdgeInsets.fromLTRB(14, 10, 14, 2),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
               decoration: BoxDecoration(
                 color: AppColors.cream,
                 borderRadius: BorderRadius.circular(10),
@@ -1803,7 +2226,7 @@ class _StopsTabState extends ConsumerState<_StopsTab> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      '${selectedTrip['trip_name']} · ${selectedTrip['route_name'] ?? ''}',
+                      '${selectedTrip['trip_name']} · ${tripStops.length} ${l10n.tr('stops')}',
                       style: const TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w800,
@@ -1811,71 +2234,171 @@ class _StopsTabState extends ConsumerState<_StopsTab> {
                       ),
                     ),
                   ),
-                  Text(
-                    '${tripStops.length} ${l10n.tr('stops')}',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                      color: AppColors.primary,
+                  if (tripStops.length > 1)
+                    TextButton.icon(
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      onPressed: () => setState(() {
+                        if (_reordering) {
+                          _reordering = false;
+                          _draftStops = [];
+                        } else {
+                          _reordering = true;
+                          _draftStops = List<RouteStop>.from(tripStops);
+                        }
+                      }),
+                      icon: Icon(_reordering ? Icons.close : Icons.swap_vert, size: 17),
+                      label: Text(_reordering ? 'Cancel' : 'Reorder'),
                     ),
-                  ),
                 ],
               ),
             ),
           Expanded(
-            child: RefreshIndicator(
-              onRefresh: () async => ref.invalidate(fleetOverviewProvider),
-              child: tripStops.isEmpty
-                  ? ListView(
-                      children: [
-                        const SizedBox(height: 60),
-                        EmptyState(
-                          icon: Icons.location_off_outlined,
-                          title: l10n.tr('no_stops_trip'),
+            child: _reordering && selectedRouteId != null
+                ? Column(
+                    children: [
+                      Expanded(
+                        child: ReorderableListView.builder(
+                          padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+                          itemCount: _draftStops.length,
+                          onReorderItem: (oldIdx, newIdx) {
+                            setState(() {
+                              final item = _draftStops.removeAt(oldIdx);
+                              _draftStops.insert(newIdx, item);
+                            });
+                          },
+                          itemBuilder: (_, idx) {
+                            final s = _draftStops[idx];
+                            final newCode = _indexToStopCode(idx);
+                            final base = _stripStopCodePrefix(s.formOptionLabel);
+                            return Card(
+                              key: ValueKey('tab_reorder_${s.id}'),
+                              margin: const EdgeInsets.only(bottom: 8),
+                              child: ListTile(
+                                leading: CircleAvatar(
+                                  backgroundColor: AppColors.cream,
+                                  child: Text(
+                                    newCode,
+                                    style: const TextStyle(
+                                      color: AppColors.primaryDark,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                ),
+                                title: Text(
+                                  '$newCode. $base',
+                                  style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+                                ),
+                                subtitle: Text('Was: ${s.formOptionLabel}', style: const TextStyle(fontSize: 11.5)),
+                                trailing: const Icon(Icons.drag_handle, color: AppColors.primary),
+                              ),
+                            );
+                          },
                         ),
-                      ],
-                    )
-                  : ListView.separated(
-                      padding: const EdgeInsets.fromLTRB(14, 10, 14, 88),
-                      itemCount: tripStops.length,
-                      separatorBuilder: (_, _) => const SizedBox(height: 8),
-                      itemBuilder: (context, idx) {
-                        final s = tripStops[idx];
-                        final subtitle = selectedTrip != null
-                            ? 'Stop #${s.stopOrder} · ${_tripTimingSummary(selectedTrip, s.id, l10n)}'
-                            : 'Stop #${s.stopOrder}';
-                        return Card(
-                          child: ListTile(
-                            leading: CircleAvatar(
-                              backgroundColor: AppColors.cream,
-                              child: Text(
-                                s.stopCode,
-                                style: const TextStyle(
-                                  color: AppColors.primaryDark,
-                                  fontWeight: FontWeight.w800,
+                      ),
+                      Container(
+                        color: Colors.white,
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                        child: SafeArea(
+                          top: false,
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: InkWell(
+                                  onTap: () => setState(() => _notifyOnReorder = !_notifyOnReorder),
+                                  child: Row(
+                                    children: [
+                                      Checkbox(
+                                        value: _notifyOnReorder,
+                                        visualDensity: VisualDensity.compact,
+                                        onChanged: (v) => setState(() => _notifyOnReorder = v ?? true),
+                                      ),
+                                      const Expanded(
+                                        child: Text(
+                                          'Notify affected students',
+                                          style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                                 ),
                               ),
-                            ),
-                            title: Text(
-                              s.formOptionLabel,
-                              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
-                            ),
-                            subtitle: Text(
-                              subtitle,
-                              style: const TextStyle(fontSize: 11.5),
-                            ),
-                            trailing: IconButton(
-                              tooltip: l10n.tr('delete'),
-                              visualDensity: VisualDensity.compact,
-                              icon: const Icon(Icons.delete_outline, size: 19, color: AppColors.danger),
-                              onPressed: () => _deleteStop(context, s, l10n),
-                            ),
-                            onTap: () => _editStop(context, s, l10n),
+                              ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(backgroundColor: AppColors.success),
+                                onPressed: _savingOrder ? null : () => _saveOrder(selectedRouteId),
+                                icon: _savingOrder
+                                    ? const SizedBox(
+                                        width: 16,
+                                        height: 16,
+                                        child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                                      )
+                                    : const Icon(Icons.check, size: 17),
+                                label: Text(_savingOrder ? 'Saving...' : 'Save Order'),
+                              ),
+                            ],
                           ),
-                        );
-                      },
-                    ),
-            ),
+                        ),
+                      ),
+                    ],
+                  )
+                : RefreshIndicator(
+                    onRefresh: () async => ref.invalidate(fleetOverviewProvider),
+                    child: tripStops.isEmpty
+                        ? ListView(
+                            children: [
+                              const SizedBox(height: 60),
+                              EmptyState(
+                                icon: Icons.location_off_outlined,
+                                title: l10n.tr('no_stops_trip'),
+                              ),
+                            ],
+                          )
+                        : ListView.separated(
+                            padding: const EdgeInsets.fromLTRB(14, 10, 14, 88),
+                            itemCount: tripStops.length,
+                            separatorBuilder: (_, _) => const SizedBox(height: 8),
+                            itemBuilder: (context, idx) {
+                              final s = tripStops[idx];
+                              final subtitle = selectedTrip != null
+                                  ? 'Stop #${s.stopOrder} · ${_tripTimingSummary(selectedTrip, s.id, l10n)}'
+                                  : 'Stop #${s.stopOrder}';
+                              return Card(
+                                child: ListTile(
+                                  leading: CircleAvatar(
+                                    backgroundColor: AppColors.cream,
+                                    child: Text(
+                                      s.stopCode,
+                                      style: const TextStyle(
+                                        color: AppColors.primaryDark,
+                                        fontWeight: FontWeight.w800,
+                                      ),
+                                    ),
+                                  ),
+                                  title: Text(
+                                    s.formOptionLabel,
+                                    style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+                                  ),
+                                  subtitle: Text(
+                                    subtitle,
+                                    style: const TextStyle(fontSize: 11.5),
+                                  ),
+                                  trailing: IconButton(
+                                    tooltip: l10n.tr('delete'),
+                                    visualDensity: VisualDensity.compact,
+                                    icon: const Icon(Icons.delete_outline, size: 19, color: AppColors.danger),
+                                    onPressed: () async {
+                                      final deleted = await _deleteOrReassignStop(context, ref, s, tripStops);
+                                      if (deleted) ref.invalidate(fleetOverviewProvider);
+                                    },
+                                  ),
+                                  onTap: () => _editStop(context, s, l10n),
+                                ),
+                              );
+                            },
+                          ),
+                  ),
           ),
         ],
       ),
@@ -1888,59 +2411,80 @@ class _BusesTab extends ConsumerWidget {
   const _BusesTab({required this.buses});
 
   Future<void> _addBus(BuildContext context, WidgetRef ref) async {
+    final l10n = AppL10n(ref.read(appLanguageProvider));
     final codeCtrl = TextEditingController();
     final regCtrl = TextEditingController();
     final capCtrl = TextEditingController(text: '50');
     final driverCtrl = TextEditingController();
     final phoneCtrl = TextEditingController();
+    bool saving = false;
 
-    await showDialog<void>(
+    final saved = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Add Bus'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(controller: codeCtrl, decoration: const InputDecoration(labelText: 'Bus Code (e.g. BUS-03)')),
-              const SizedBox(height: 8),
-              TextField(controller: regCtrl, decoration: const InputDecoration(labelText: 'Registration No.')),
-              const SizedBox(height: 8),
-              TextField(controller: capCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Capacity')),
-              const SizedBox(height: 8),
-              TextField(controller: driverCtrl, decoration: const InputDecoration(labelText: 'Driver Name')),
-              const SizedBox(height: 8),
-              TextField(controller: phoneCtrl, keyboardType: TextInputType.phone, decoration: const InputDecoration(labelText: 'Driver Phone')),
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => PopScope(
+          canPop: !saving,
+          child: AlertDialog(
+            title: Text(l10n.tr('add_bus')),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(controller: codeCtrl, enabled: !saving, decoration: const InputDecoration(labelText: 'Bus Code (e.g. BUS-03)')),
+                  const SizedBox(height: 8),
+                  TextField(controller: regCtrl, enabled: !saving, decoration: const InputDecoration(labelText: 'Registration No.')),
+                  const SizedBox(height: 8),
+                  TextField(controller: capCtrl, enabled: !saving, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Capacity')),
+                  const SizedBox(height: 8),
+                  TextField(controller: driverCtrl, enabled: !saving, decoration: InputDecoration(labelText: l10n.tr('driver_name'))),
+                  const SizedBox(height: 8),
+                  TextField(controller: phoneCtrl, enabled: !saving, keyboardType: TextInputType.phone, decoration: InputDecoration(labelText: l10n.tr('driver_phone'))),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: saving ? null : () => Navigator.pop(ctx, false),
+                child: Text(l10n.tr('cancel')),
+              ),
+              ElevatedButton(
+                onPressed: saving
+                    ? null
+                    : () async {
+                        setS(() => saving = true);
+                        try {
+                          await ref.read(apiClientProvider).post('/admin/buses', data: {
+                            'bus_code': codeCtrl.text.trim(),
+                            'registration_no': regCtrl.text.trim(),
+                            'capacity': int.tryParse(capCtrl.text) ?? 40,
+                            'driver_name': driverCtrl.text.trim(),
+                            'driver_phone': phoneCtrl.text.trim(),
+                          });
+                          if (ctx.mounted) Navigator.pop(ctx, true);
+                        } catch (e) {
+                          if (ctx.mounted) {
+                            setS(() => saving = false);
+                            showAppSnack(ctx, e.toString(), isError: true);
+                          }
+                        }
+                      },
+                child: Text(saving ? l10n.tr('saving') : l10n.tr('save')),
+              ),
             ],
           ),
         ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-          ElevatedButton(
-            onPressed: () async {
-              try {
-                await ref.read(apiClientProvider).post('/admin/buses', data: {
-                  'bus_code': codeCtrl.text.trim(),
-                  'registration_no': regCtrl.text.trim(),
-                  'capacity': int.tryParse(capCtrl.text) ?? 40,
-                  'driver_name': driverCtrl.text.trim(),
-                  'driver_phone': phoneCtrl.text.trim(),
-                });
-                ref.invalidate(fleetOverviewProvider);
-                if (ctx.mounted) Navigator.pop(ctx);
-              } catch (e) {
-                if (ctx.mounted) showAppSnack(ctx, e.toString(), isError: true);
-              }
-            },
-            child: const Text('Save'),
-          ),
-        ],
       ),
     );
+    if (saved == true) {
+      ref.invalidate(fleetOverviewProvider);
+      if (context.mounted) showAppSnack(context, 'Bus added');
+    }
   }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = AppL10n(ref.watch(appLanguageProvider));
     return Scaffold(
       backgroundColor: Colors.transparent,
       floatingActionButton: FloatingActionButton.extended(
@@ -1948,7 +2492,7 @@ class _BusesTab extends ConsumerWidget {
         backgroundColor: AppColors.primary,
         foregroundColor: Colors.white,
         icon: const Icon(Icons.add),
-        label: const Text('Add Bus'),
+        label: Text(l10n.tr('add_bus')),
       ),
       body: ListView.separated(
         padding: const EdgeInsets.fromLTRB(14, 14, 14, 84),
@@ -1962,8 +2506,10 @@ class _BusesTab extends ConsumerWidget {
                 backgroundColor: AppColors.primary,
                 child: Icon(Icons.directions_bus, color: Colors.white),
               ),
-              title: Text('${b.busCode} · ${b.registrationNo}',
-                  style: const TextStyle(fontWeight: FontWeight.w700)),
+              title: Text(
+                '${b.busCode} · ${b.registrationNo}',
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
               subtitle: Text('Capacity: ${b.capacity} · Driver: ${b.driverName ?? "—"}'),
               trailing: b.driverPhone != null && b.driverPhone!.isNotEmpty
                   ? IconButton(

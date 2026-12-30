@@ -164,6 +164,9 @@ class AdmissionApplication {
   final String department;
   final List<String> warnings;
   final String status;
+  final int? studentId;
+  final String? studentCode;
+  final String? studentStatus;
   final String? rejectionReason;
   final String? adminNotes;
 
@@ -189,6 +192,9 @@ class AdmissionApplication {
     required this.department,
     this.warnings = const [],
     required this.status,
+    this.studentId,
+    this.studentCode,
+    this.studentStatus,
     this.rejectionReason,
     this.adminNotes,
   });
@@ -215,6 +221,9 @@ class AdmissionApplication {
         department: j['department']?.toString() ?? '',
         warnings: (j['warnings'] as List<dynamic>? ?? []).map((e) => e.toString()).toList(),
         status: j['status']?.toString() ?? 'PENDING',
+        studentId: j['student_id'] != null ? (j['student_id'] as num).toInt() : null,
+        studentCode: j['student_code']?.toString(),
+        studentStatus: j['student_status']?.toString(),
         rejectionReason: j['rejection_reason']?.toString(),
         adminNotes: j['admin_notes']?.toString(),
       );
@@ -560,6 +569,57 @@ class ExpenseItem {
         status: j['status']?.toString() ?? 'POSTED',
         voidReason: j['void_reason']?.toString(),
         attachmentUrl: j['attachment_url']?.toString(),
+      );
+}
+
+class OtherIncomeItem {
+  final int id;
+  final String tripDescription;
+  final double amount;
+  final String incomeDate;
+  final String paymentMode;
+  final String? vehicleNumber;
+  final double? tripKms;
+  final String? driverName;
+  final String? partyName;
+  final String? referenceNo;
+  final String? notes;
+  final String status;
+  final String? voidReason;
+  final String? recordedByName;
+
+  const OtherIncomeItem({
+    required this.id,
+    required this.tripDescription,
+    required this.amount,
+    required this.incomeDate,
+    required this.paymentMode,
+    this.vehicleNumber,
+    this.tripKms,
+    this.driverName,
+    this.partyName,
+    this.referenceNo,
+    this.notes,
+    required this.status,
+    this.voidReason,
+    this.recordedByName,
+  });
+
+  factory OtherIncomeItem.fromJson(Map<String, dynamic> j) => OtherIncomeItem(
+        id: (j['id'] as num).toInt(),
+        tripDescription: j['trip_description']?.toString() ?? '',
+        amount: (j['amount'] as num?)?.toDouble() ?? 0,
+        incomeDate: j['income_date']?.toString() ?? '',
+        paymentMode: j['payment_mode']?.toString() ?? 'CASH',
+        vehicleNumber: j['vehicle_number']?.toString(),
+        tripKms: j['trip_kms'] != null ? (j['trip_kms'] as num).toDouble() : null,
+        driverName: j['driver_name']?.toString(),
+        partyName: j['party_name']?.toString(),
+        referenceNo: j['reference_no']?.toString(),
+        notes: j['notes']?.toString(),
+        status: j['status']?.toString() ?? 'POSTED',
+        voidReason: j['void_reason']?.toString(),
+        recordedByName: j['recorded_by_name']?.toString(),
       );
 }
 

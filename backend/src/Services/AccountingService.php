@@ -30,7 +30,7 @@ final class AccountingService
                 SUM(CASE WHEN p.status = \'VOIDED\' THEN 1 ELSE 0 END) AS voided_count,
                 SUM(CASE WHEN p.status = \'POSTED\' AND p.entry_kind = \'PAYMENT\' THEN 1 ELSE 0 END) AS payment_count
             FROM fee_payments p
-            INNER JOIN students s ON s.id = p.student_id AND s.admission_status = \'APPROVED\'
+            INNER JOIN students s ON s.id = p.student_id
             WHERE ' . implode(' AND ', $payWhere);
         $pStmt = $pdo->prepare($paySql);
         $pStmt->execute($payParams);
@@ -38,12 +38,37 @@ final class AccountingService
 
         $grossCollected = round((float) ($pRow['gross_collected'] ?? 0), 2);
         $refunds = round((float) ($pRow['refunds'] ?? 0), 2);
-        $netFeeCollected = round($grossCollected - $refunds, 2);
+        $studentFeeNet = round($grossCollected - $refunds, 2);
 
-        // Payment mode breakdown
+        // Other Income (extra / private trips — posted entries in date range)
+        $hasOtherIncome = $this->hasOtherIncomeTable($pdo);
+        $otherIncomeTotal = 0.0;
+        $otherIncomeCount = 0;
+        $voidedOtherIncomeAmt = 0.0;
+        $includeOtherIncome = $hasOtherIncome && $tripId === null && $busId === null;
+        if ($includeOtherIncome) {
+            $oiStmt = $pdo->prepare(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN status = 'POSTED' THEN amount ELSE 0 END), 0) AS total_other,
+                    COALESCE(SUM(CASE WHEN status = 'VOIDED' THEN amount ELSE 0 END), 0) AS voided_other,
+                    SUM(CASE WHEN status = 'POSTED' THEN 1 ELSE 0 END) AS other_count
+                 FROM other_income
+                 WHERE income_date BETWEEN ? AND ?"
+            );
+            $oiStmt->execute([$fromDate, $toDate]);
+            $oiRow = $oiStmt->fetch() ?: [];
+            $otherIncomeTotal = round((float) ($oiRow['total_other'] ?? 0), 2);
+            $otherIncomeCount = (int) ($oiRow['other_count'] ?? 0);
+            $voidedOtherIncomeAmt = round((float) ($oiRow['voided_other'] ?? 0), 2);
+        }
+
+        // Combined net income from student fees + other income
+        $netFeeCollected = round($studentFeeNet + $otherIncomeTotal, 2);
+
+        // Payment mode breakdown (student fee payments + other income)
         $modeSql = 'SELECT p.payment_mode, COALESCE(SUM(p.amount), 0) AS total
             FROM fee_payments p
-            INNER JOIN students s ON s.id = p.student_id AND s.admission_status = \'APPROVED\'
+            INNER JOIN students s ON s.id = p.student_id
             WHERE p.status = \'POSTED\' AND p.entry_kind = \'PAYMENT\' AND ' . implode(' AND ', $payWhere) . '
             GROUP BY p.payment_mode';
         $mStmt = $pdo->prepare($modeSql);
@@ -51,6 +76,19 @@ final class AccountingService
         $byMode = [];
         foreach ($mStmt->fetchAll() as $m) {
             $byMode[(string) $m['payment_mode']] = round((float) $m['total'], 2);
+        }
+        if ($includeOtherIncome) {
+            $oiModeStmt = $pdo->prepare(
+                "SELECT payment_mode, COALESCE(SUM(amount), 0) AS total
+                 FROM other_income
+                 WHERE status = 'POSTED' AND income_date BETWEEN ? AND ?
+                 GROUP BY payment_mode"
+            );
+            $oiModeStmt->execute([$fromDate, $toDate]);
+            foreach ($oiModeStmt->fetchAll() as $m) {
+                $mk = (string) $m['payment_mode'];
+                $byMode[$mk] = round(($byMode[$mk] ?? 0.0) + (float) $m['total'], 2);
+            }
         }
 
         // Adjustments (additions/fines & deductions/concessions)
@@ -143,7 +181,7 @@ final class AccountingService
             "SELECT COALESCE(t.trip_name, 'Unassigned') AS trip_name,
                     COALESCE(SUM(CASE WHEN p.entry_kind = 'PAYMENT' THEN p.amount ELSE -p.amount END), 0) AS total
              FROM fee_payments p
-             INNER JOIN students s ON s.id = p.student_id AND s.admission_status = 'APPROVED'
+             INNER JOIN students s ON s.id = p.student_id
              LEFT JOIN student_trip_assignments sta ON sta.student_id = s.id AND sta.is_active = 1
              LEFT JOIN trips t ON t.id = sta.trip_id
              WHERE p.status = 'POSTED' AND p.payment_date BETWEEN ? AND ?
@@ -159,20 +197,25 @@ final class AccountingService
         return [
             'period' => ['from' => $fromDate, 'to' => $toDate],
             'kpis'   => [
-                'gross_fee_collected' => $grossCollected,
-                'total_refunds'       => $refunds,
-                'net_fee_collected'   => $netFeeCollected,
-                'total_additions'     => $totalAdditions,
-                'total_deductions'    => $totalDeductions,
-                'base_billed'         => $baseBilled,
-                'pending_dues'        => $pendingDues,
-                'total_expenses'      => $totalExpenses,
-                'net_surplus'         => round($netFeeCollected - $totalExpenses, 2),
-                'payment_count'       => (int) ($pRow['payment_count'] ?? 0),
-                'expense_count'       => (int) ($eRow['expense_count'] ?? 0),
-                'voided_fee_count'    => (int) ($pRow['voided_count'] ?? 0),
-                'voided_fee_amount'   => round((float) ($pRow['voided_amount'] ?? 0), 2),
-                'voided_expense_amt'  => round((float) ($eRow['voided_expenses'] ?? 0), 2),
+                'gross_fee_collected'     => $grossCollected,
+                'total_refunds'           => $refunds,
+                'student_fee_net'         => $studentFeeNet,
+                'other_income_total'      => $otherIncomeTotal,
+                'other_income_count'      => $otherIncomeCount,
+                'total_income'            => $netFeeCollected,
+                'net_fee_collected'       => $netFeeCollected,
+                'total_additions'         => $totalAdditions,
+                'total_deductions'        => $totalDeductions,
+                'base_billed'             => $baseBilled,
+                'pending_dues'            => $pendingDues,
+                'total_expenses'          => $totalExpenses,
+                'net_surplus'             => round($netFeeCollected - $totalExpenses, 2),
+                'payment_count'           => (int) ($pRow['payment_count'] ?? 0),
+                'expense_count'           => (int) ($eRow['expense_count'] ?? 0),
+                'voided_fee_count'        => (int) ($pRow['voided_count'] ?? 0),
+                'voided_fee_amount'       => round((float) ($pRow['voided_amount'] ?? 0), 2),
+                'voided_expense_amt'      => round((float) ($eRow['voided_expenses'] ?? 0), 2),
+                'voided_other_income_amt' => $voidedOtherIncomeAmt,
             ],
             'collection_by_mode'  => $byMode,
             'collection_by_trip'  => $collectionByTrip,
@@ -190,6 +233,31 @@ final class AccountingService
     {
         $pdo = Database::connection();
 
+        $otherIncomeUnion = '';
+        $params = [$fromDate, $toDate, $fromDate, $toDate];
+        if ($this->hasOtherIncomeTable($pdo)) {
+            $otherIncomeUnion = "
+            UNION ALL
+
+            SELECT
+                oi.income_date AS txn_date,
+                oi.created_at,
+                'IN' AS flow,
+                'OTHER_INCOME' AS category,
+                COALESCE(NULLIF(oi.party_name, ''), oi.trip_description) AS party,
+                COALESCE(NULLIF(oi.reference_no, ''), CONCAT('INC-', oi.id)) AS ref_no,
+                oi.payment_mode,
+                oi.amount,
+                CONCAT_WS(' · ', oi.trip_description, NULLIF(oi.vehicle_number, ''),
+                    CASE WHEN oi.trip_kms IS NOT NULL THEN CONCAT(oi.trip_kms, ' km') ELSE NULL END,
+                    NULLIF(oi.driver_name, '')) AS notes
+            FROM other_income oi
+            WHERE oi.status = 'POSTED' AND oi.income_date BETWEEN ? AND ?
+            ";
+            $params[] = $fromDate;
+            $params[] = $toDate;
+        }
+
         $sql = "
             SELECT
                 p.payment_date AS txn_date,
@@ -202,7 +270,7 @@ final class AccountingService
                 p.amount,
                 p.remarks AS notes
             FROM fee_payments p
-            INNER JOIN students s ON s.id = p.student_id AND s.admission_status = 'APPROVED'
+            INNER JOIN students s ON s.id = p.student_id
             WHERE p.status = 'POSTED' AND p.payment_date BETWEEN ? AND ?
 
             UNION ALL
@@ -220,11 +288,11 @@ final class AccountingService
             FROM expenses e
             INNER JOIN expense_categories c ON c.id = e.category_id
             WHERE e.status = 'POSTED' AND e.expense_date BETWEEN ? AND ?
-
+            {$otherIncomeUnion}
             ORDER BY txn_date ASC, created_at ASC
         ";
         $stmt = $pdo->prepare($sql);
-        $stmt->execute([$fromDate, $toDate, $fromDate, $toDate]);
+        $stmt->execute($params);
         $rows = $stmt->fetchAll();
 
         $balance = 0.0;
@@ -262,7 +330,7 @@ final class AccountingService
             "SELECT DATE_FORMAT(p.payment_date, '%Y-%m') AS ym,
                     COALESCE(SUM(CASE WHEN p.entry_kind = 'PAYMENT' THEN p.amount ELSE -p.amount END), 0) AS total
              FROM fee_payments p
-             INNER JOIN students s ON s.id = p.student_id AND s.admission_status = 'APPROVED'
+             INNER JOIN students s ON s.id = p.student_id
              WHERE p.status = 'POSTED' AND YEAR(p.payment_date) = ?
              GROUP BY ym"
         );
@@ -284,19 +352,47 @@ final class AccountingService
             $expMap[(string) $r['ym']] = round((float) $r['total'], 2);
         }
 
+        $otherIncomeMap = [];
+        if ($this->hasOtherIncomeTable($pdo)) {
+            $oiChartStmt = $pdo->prepare(
+                "SELECT DATE_FORMAT(income_date, '%Y-%m') AS ym, COALESCE(SUM(amount), 0) AS total
+                 FROM other_income
+                 WHERE status = 'POSTED' AND YEAR(income_date) = ?
+                 GROUP BY ym"
+            );
+            $oiChartStmt->execute([$year]);
+            foreach ($oiChartStmt->fetchAll() as $r) {
+                $otherIncomeMap[(string) $r['ym']] = round((float) $r['total'], 2);
+            }
+        }
+
         $series = [];
         for ($m = 1; $m <= 12; $m++) {
             $ym = sprintf('%04d-%02d', $year, $m);
-            $col = $incomeMap[$ym] ?? 0.0;
+            $feeCol = $incomeMap[$ym] ?? 0.0;
+            $otherCol = $otherIncomeMap[$ym] ?? 0.0;
+            $col = round($feeCol + $otherCol, 2);
             $exp = $expMap[$ym] ?? 0.0;
             $series[] = [
-                'month'     => $ym,
-                'label'     => date('M', mktime(0, 0, 0, $m, 1, $year)),
-                'collected' => $col,
-                'expenses'  => $exp,
-                'net'       => round($col - $exp, 2),
+                'month'             => $ym,
+                'label'             => date('M', mktime(0, 0, 0, $m, 1, $year)),
+                'student_collected' => $feeCol,
+                'other_income'      => $otherCol,
+                'collected'         => $col,
+                'expenses'          => $exp,
+                'net'               => round($col - $exp, 2),
             ];
         }
         return $series;
+    }
+
+    private function hasOtherIncomeTable(\PDO $pdo): bool
+    {
+        try {
+            $stmt = $pdo->query("SHOW TABLES LIKE 'other_income'");
+            return $stmt !== false && $stmt->fetchColumn() !== false;
+        } catch (\Throwable) {
+            return false;
+        }
     }
 }

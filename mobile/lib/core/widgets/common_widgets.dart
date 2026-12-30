@@ -1,25 +1,36 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../l10n/app_l10n.dart';
 import '../theme/app_theme.dart';
 import 'error_page.dart';
 
-class StatusChip extends StatelessWidget {
+class StatusChip extends ConsumerWidget {
   final String label;
+  final String? statusCode;
   final Color? fg;
   final Color? bg;
 
-  const StatusChip({super.key, required this.label, this.fg, this.bg});
+  const StatusChip({
+    super.key,
+    required this.label,
+    this.statusCode,
+    this.fg,
+    this.bg,
+  });
 
   factory StatusChip.forStatus(String status) {
     final upper = status.toUpperCase();
     return switch (upper) {
       'APPROVED' || 'PAID' || 'POSTED' || 'SENT' => StatusChip(
         label: upper,
+        statusCode: upper,
         fg: AppColors.success,
         bg: AppColors.successBg,
       ),
       'PENDING' || 'PARTIAL' || 'WAIVED' || 'SKIPPED' => StatusChip(
         label: upper,
+        statusCode: upper,
         fg: AppColors.warning,
         bg: AppColors.warningBg,
       ),
@@ -28,13 +39,17 @@ class StatusChip extends StatelessWidget {
       'VOIDED' ||
       'UNPAID' ||
       'FAILED' ||
-      'SUSPENDED' => StatusChip(
+      'SUSPENDED' ||
+      'LEFT' ||
+      'INACTIVE' => StatusChip(
         label: upper,
+        statusCode: upper,
         fg: AppColors.danger,
         bg: AppColors.dangerBg,
       ),
       _ => StatusChip(
         label: upper.replaceAll('_', ' '),
+        statusCode: upper,
         fg: AppColors.info,
         bg: AppColors.infoBg,
       ),
@@ -42,7 +57,10 @@ class StatusChip extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final displayText = statusCode != null
+        ? AppL10n(ref.watch(appLanguageProvider)).statusLabel(statusCode!)
+        : label;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       decoration: BoxDecoration(
@@ -50,7 +68,7 @@ class StatusChip extends StatelessWidget {
         borderRadius: BorderRadius.circular(20),
       ),
       child: Text(
-        label,
+        displayText,
         style: TextStyle(
           color: fg ?? AppColors.primary,
           fontSize: 11,
@@ -276,7 +294,7 @@ class InfoRow extends StatelessWidget {
   }
 }
 
-class NotificationBellButton extends StatelessWidget {
+class NotificationBellButton extends ConsumerWidget {
   final int unreadCount;
   final VoidCallback onPressed;
 
@@ -287,10 +305,11 @@ class NotificationBellButton extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = AppL10n(ref.watch(appLanguageProvider));
     return IconButton(
       onPressed: onPressed,
-      tooltip: 'Notifications',
+      tooltip: l10n.tr('notifications'),
       icon: Badge(
         isLabelVisible: unreadCount > 0,
         label: Text(unreadCount > 99 ? '99+' : '$unreadCount'),

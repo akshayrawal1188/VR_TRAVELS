@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../core/l10n/app_l10n.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/common_widgets.dart';
@@ -70,21 +71,22 @@ class _AdminAnnouncementsScreenState
       return;
     }
 
+    final l10n = AppL10n(ref.read(appLanguageProvider));
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Send Announcement?'),
+        title: Text(l10n.tr('send_announcement_q')),
         content: Text(
-          'This notification will be sent to all $_activeStudentCount approved student(s).',
+          l10n.trf('sends_to_all_n', {'n': _activeStudentCount}),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
+            child: Text(l10n.tr('cancel')),
           ),
           ElevatedButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Send Now'),
+            child: Text(l10n.tr('send_now')),
           ),
         ],
       ),
@@ -122,6 +124,7 @@ class _AdminAnnouncementsScreenState
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppL10n(ref.watch(appLanguageProvider));
     return RefreshIndicator(
       onRefresh: _load,
       child: ListView(
@@ -152,16 +155,16 @@ class _AdminAnnouncementsScreenState
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              const Text(
-                                'New Announcement',
-                                style: TextStyle(
+                              Text(
+                                l10n.tr('new_announcement'),
+                                style: const TextStyle(
                                   fontSize: 16,
                                   fontWeight: FontWeight.w800,
                                   color: AppColors.primaryDark,
                                 ),
                               ),
                               Text(
-                                'Sends to all $_activeStudentCount approved student(s)',
+                                l10n.trf('sends_to_all_n', {'n': _activeStudentCount}),
                                 style: const TextStyle(
                                   fontSize: 12,
                                   color: AppColors.textSecondary,
@@ -178,13 +181,13 @@ class _AdminAnnouncementsScreenState
                       enabled: !_sending,
                       maxLength: 180,
                       textInputAction: TextInputAction.next,
-                      decoration: const InputDecoration(
-                        labelText: 'Title',
-                        hintText: 'e.g. Bus Timing Update',
+                      decoration: InputDecoration(
+                        labelText: l10n.tr('title_label'),
+                        hintText: l10n.tr('title_ann_hint'),
                         counterText: '',
                       ),
                       validator: (v) => (v == null || v.trim().length < 2)
-                          ? 'Enter an announcement title'
+                          ? l10n.tr('required_field')
                           : null,
                     ),
                     const SizedBox(height: 12),
@@ -193,13 +196,13 @@ class _AdminAnnouncementsScreenState
                       enabled: !_sending,
                       maxLines: 4,
                       maxLength: 1000,
-                      decoration: const InputDecoration(
-                        labelText: 'Message',
-                        hintText: 'Write your message for all students...',
+                      decoration: InputDecoration(
+                        labelText: l10n.tr('message_label'),
+                        hintText: l10n.tr('message_ann_hint'),
                         alignLabelWithHint: true,
                       ),
                       validator: (v) => (v == null || v.trim().length < 2)
-                          ? 'Enter a message'
+                          ? l10n.tr('required_field')
                           : null,
                     ),
                     const SizedBox(height: 12),
@@ -215,7 +218,7 @@ class _AdminAnnouncementsScreenState
                               ),
                             )
                           : const Icon(Icons.send_rounded, size: 18),
-                      label: Text(_sending ? 'Sending...' : 'Send Announcement'),
+                      label: Text(_sending ? l10n.tr('sending') : l10n.tr('send_announcement')),
                     ),
                   ],
                 ),
@@ -223,9 +226,9 @@ class _AdminAnnouncementsScreenState
             ),
           ),
           const SizedBox(height: 18),
-          const Text(
-            'Sent Announcements',
-            style: TextStyle(
+          Text(
+            l10n.tr('sent_announcements'),
+            style: const TextStyle(
               fontSize: 15.5,
               fontWeight: FontWeight.w800,
               color: AppColors.primaryDark,
@@ -240,10 +243,10 @@ class _AdminAnnouncementsScreenState
           else if (_error != null)
             ErrorState(message: _error!, onRetry: _load)
           else if (_items.isEmpty)
-            const EmptyState(
+            EmptyState(
               icon: Icons.campaign_outlined,
-              title: 'No announcements sent yet',
-              message: 'Messages you broadcast to students will appear here.',
+              title: l10n.tr('no_announcements_yet'),
+              message: l10n.tr('announcements_empty_msg'),
             )
           else
             for (final item in _items)

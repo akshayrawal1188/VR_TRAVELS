@@ -119,6 +119,10 @@ class _VRTravelsAppState extends ConsumerState<VRTravelsApp>
         _lastSeenNotifId = newestId;
         ref.invalidate(notificationsListProvider);
         for (final n in fresh) {
+          // If FCM already delivered this alert, let FCM/OS display it (prevents duplicate banner).
+          if (FcmService.isFirebaseReady && n.pushStatus == 'SENT') {
+            continue;
+          }
           await FcmService.showLocalAlert(
             id: n.id,
             title: n.title,

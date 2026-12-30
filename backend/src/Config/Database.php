@@ -32,6 +32,11 @@ final class Database
                 PDO::ATTR_EMULATE_PREPARES   => false,
                 PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci",
             ]);
+            // Keep MySQL NOW() / CURRENT_TIMESTAMP aligned with PHP APP_TIMEZONE (e.g. +05:30 IST).
+            $tzOffset = (new \DateTimeImmutable('now'))->format('P');
+            if (preg_match('/^[+-]\d{2}:\d{2}$/', $tzOffset) === 1) {
+                self::$instance->exec("SET time_zone = '{$tzOffset}'");
+            }
         } catch (PDOException $e) {
             error_log('[VRTravels DB] Connection failed: ' . $e->getMessage());
             throw new HttpException(500, 'Database connection failed.', 'DB_CONNECTION_ERROR');

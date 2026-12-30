@@ -49,11 +49,13 @@ final class AdmissionController
 
         $sql = 'SELECT a.*, rs.display_name AS matched_stop_name, rs.form_option_label AS matched_stop_label,
                        rs.default_monthly_fee AS matched_stop_fee, t.trip_name AS matched_trip_name,
-                       af.slug AS form_slug, af.title AS form_title
+                       af.slug AS form_slug, af.title AS form_title,
+                       st.id AS student_id, st.student_code AS student_code, st.admission_status AS student_status
                 FROM admission_applications a
                 LEFT JOIN route_stops rs ON rs.id = a.matched_stop_id
                 LEFT JOIN trips t ON t.id = a.matched_trip_id
-                LEFT JOIN admission_forms af ON af.id = a.form_id';
+                LEFT JOIN admission_forms af ON af.id = a.form_id
+                LEFT JOIN students st ON st.application_id = a.id';
         if ($where !== []) {
             $sql .= ' WHERE ' . implode(' AND ', $where);
         }
@@ -84,11 +86,13 @@ final class AdmissionController
         $stmt = Database::connection()->prepare(
             'SELECT a.*, rs.display_name AS matched_stop_name, rs.form_option_label AS matched_stop_label,
                     rs.default_monthly_fee AS matched_stop_fee, t.trip_name AS matched_trip_name,
-                    af.slug AS form_slug, af.title AS form_title
+                    af.slug AS form_slug, af.title AS form_title,
+                    st.id AS student_id, st.student_code AS student_code, st.admission_status AS student_status
              FROM admission_applications a
              LEFT JOIN route_stops rs ON rs.id = a.matched_stop_id
              LEFT JOIN trips t ON t.id = a.matched_trip_id
              LEFT JOIN admission_forms af ON af.id = a.form_id
+             LEFT JOIN students st ON st.application_id = a.id
              WHERE a.id = ? LIMIT 1'
         );
         $stmt->execute([$id]);
@@ -193,6 +197,9 @@ final class AdmissionController
             'warnings'           => $r['validation_warnings_json'] ? json_decode((string) $r['validation_warnings_json'], true) : [],
             'raw_payload'        => $r['raw_payload'] ? json_decode((string) $r['raw_payload'], true) : new \stdClass(),
             'status'             => (string) $r['status'],
+            'student_id'         => isset($r['student_id']) && $r['student_id'] !== null ? (int) $r['student_id'] : null,
+            'student_code'       => $r['student_code'] ?? null,
+            'student_status'     => $r['student_status'] ?? null,
             'rejection_reason'   => $r['rejection_reason'],
             'admin_notes'        => $r['admin_notes'],
             'reviewed_at'        => $r['reviewed_at'],

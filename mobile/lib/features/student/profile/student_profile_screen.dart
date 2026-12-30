@@ -90,7 +90,7 @@ class StudentProfileScreen extends ConsumerWidget {
                                   ),
                                 ),
                                 Text(
-                                  'STUDENT BUS PASS · ${p['student_code'] ?? ''}',
+                                  '${l10n.tr('student_bus_pass')} · ${p['student_code'] ?? ''}',
                                   style: const TextStyle(
                                     color: AppColors.cream,
                                     fontSize: 11,
@@ -153,51 +153,51 @@ class StudentProfileScreen extends ConsumerWidget {
                           ),
                           const Divider(height: 24),
                           InfoRow(
-                            label: 'Student Name',
+                            label: l10n.tr('student_name'),
                             value: displayName,
                             icon: Icons.person_outline,
                           ),
                           InfoRow(
-                            label: 'Student ID',
+                            label: l10n.tr('student_id'),
                             value: studentCode,
                             icon: Icons.badge_outlined,
                           ),
                           InfoRow(
-                            label: 'Phone Number',
+                            label: l10n.tr('phone_number'),
                             value: p['phone_number']?.toString() ?? '',
                             icon: Icons.phone_android,
                           ),
                           InfoRow(
-                            label: 'Father Mob. No.',
+                            label: l10n.tr('father_mobile'),
                             value: p['father_mobile_no']?.toString() ?? '',
                             icon: Icons.family_restroom,
                           ),
                           InfoRow(
-                            label: 'Department',
+                            label: l10n.tr('department'),
                             value: p['department']?.toString() ?? '',
                             icon: Icons.school_outlined,
                           ),
                           InfoRow(
-                            label: 'Address',
+                            label: l10n.tr('address'),
                             value: p['address']?.toString() ?? '',
                             icon: Icons.home_outlined,
                           ),
                           if (assignment != null) ...[
                             const Divider(height: 20),
                             InfoRow(
-                              label: 'Pick Up (Stop)',
+                              label: l10n.tr('pickup_stop_label'),
                               value: assignment['stop_label']?.toString() ?? '',
                               icon: Icons.location_on_outlined,
                             ),
                             InfoRow(
-                              label: 'Trip',
+                              label: l10n.tr('trip_label'),
                               value:
-                                  '${assignment['trip_name'] ?? ''} (${assignment['bus_code'] ?? 'Bus TBD'})',
+                                  '${assignment['trip_name'] ?? ''} (${assignment['bus_code'] ?? 'TBD'})',
                               icon: Icons.directions_bus_outlined,
                             ),
                           ],
                           InfoRow(
-                            label: 'Monthly Fee',
+                            label: l10n.tr('monthly_fee'),
                             value: Formatters.money(
                               (p['assigned_monthly_fee'] as num?)?.toDouble() ?? 0,
                               decimals: false,
@@ -220,9 +220,9 @@ class StudentProfileScreen extends ConsumerWidget {
                                   backgroundColor: Colors.white,
                                 ),
                                 const SizedBox(height: 6),
-                                const Text(
-                                  'Show this pass QR for boarding verification',
-                                  style: TextStyle(
+                                Text(
+                                  l10n.tr('qr_hint'),
+                                  style: const TextStyle(
                                     fontSize: 11,
                                     color: AppColors.textSecondary,
                                   ),

@@ -10,6 +10,7 @@ import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/common_widgets.dart';
 import '../../auth/auth_provider.dart';
 import '../routes/admin_routes_screen.dart';
+import '../widgets/edit_student_sheet.dart';
 
 class AdminAdmissionsScreen extends ConsumerStatefulWidget {
   const AdminAdmissionsScreen({super.key});
@@ -292,150 +293,249 @@ class _AdminAdmissionsScreenState extends ConsumerState<AdminAdmissionsScreen> {
     );
     final concCtrl = TextEditingController(text: '0');
     bool genDue = true;
+    bool approving = false;
+
+    List<RouteStop> stopsForTrip(int? tripId) {
+      final t = trips.where((e) => e.id == tripId).firstOrNull;
+      if (t == null) return stops;
+      final filtered = stops.where((s) => s.routeId == t.routeId).toList()
+        ..sort((a, b) => a.stopOrder.compareTo(b.stopOrder));
+      return filtered;
+    }
+
+    if (selectedTripId != null) {
+      final tripStops = stopsForTrip(selectedTripId);
+      if (!tripStops.any((s) => s.id == selectedStopId)) {
+        selectedStopId = tripStops.isNotEmpty ? tripStops.first.id : null;
+      }
+    }
 
     if (!mounted) return;
     final res = await showModalBottomSheet<Map<String, dynamic>>(
       context: context,
       isScrollControlled: true,
+      isDismissible: false,
+      enableDrag: false,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setS) => Padding(
-          padding: EdgeInsets.fromLTRB(
-            18,
-            18,
-            18,
-            MediaQuery.of(ctx).viewInsets.bottom + 18,
-          ),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  'Approve: ${app.fullName}',
-                  style: const TextStyle(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  'Phone: ${app.phoneNumber} · Dept: ${app.department}',
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    color: AppColors.textSecondary,
-                  ),
-                ),
-                const SizedBox(height: 14),
-                DropdownButtonFormField<int>(
-                  initialValue: trips.any((t) => t.id == selectedTripId)
-                      ? selectedTripId
-                      : (trips.isNotEmpty ? trips.first.id : null),
-                  decoration: const InputDecoration(labelText: 'Assign Trip'),
-                  items: trips
-                      .map(
-                        (t) => DropdownMenuItem(
-                          value: t.id,
+        builder: (ctx, setS) {
+          final visibleStops = stopsForTrip(selectedTripId);
+          final safeStopId = visibleStops.any((s) => s.id == selectedStopId)
+              ? selectedStopId
+              : (visibleStops.isNotEmpty ? visibleStops.first.id : null);
+          return PopScope(
+            canPop: !approving,
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                18,
+                14,
+                18,
+                MediaQuery.of(ctx).viewInsets.bottom + 18,
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
                           child: Text(
-                            '${t.tripName} (${t.assignedCount}/${t.effectiveCapacity ?? "∞"})',
+                            'Approve: ${app.fullName}',
+                            style: const TextStyle(
+                              fontSize: 17,
+                              fontWeight: FontWeight.w800,
+                            ),
                           ),
                         ),
-                      )
-                      .toList(),
-                  onChanged: (v) => setS(() => selectedTripId = v),
-                ),
-                const SizedBox(height: 10),
-                DropdownButtonFormField<int>(
-                  initialValue: stops.any((s) => s.id == selectedStopId)
-                      ? selectedStopId
-                      : (stops.isNotEmpty ? stops.first.id : null),
-                  decoration: const InputDecoration(
-                    labelText: 'Confirm Pick Up (Stop)',
-                  ),
-                  items: stops
-                      .map(
-                        (s) => DropdownMenuItem(
-                          value: s.id,
-                          child: Text(s.formOptionLabel),
+                        IconButton(
+                          tooltip: 'Close',
+                          icon: const Icon(Icons.close),
+                          onPressed: approving ? null : () => Navigator.pop(ctx),
                         ),
-                      )
-                      .toList(),
-                  onChanged: (v) {
-                    setS(() {
-                      selectedStopId = v;
-                      final match = stops.where((s) => s.id == v).firstOrNull;
-                      if (match != null) {
-                        feeCtrl.text = match.defaultMonthlyFee.toStringAsFixed(0);
-                      }
-                    });
-                  },
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: feeCtrl,
-                        keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(
-                          labelText: 'Monthly Fee (₹)',
-                        ),
+                      ],
+                    ),
+                    Text(
+                      'Phone: ${app.phoneNumber} · Dept: ${app.department}',
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        color: AppColors.textSecondary,
                       ),
                     ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: TextField(
-                        controller: concCtrl,
-                        keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(
-                          labelText: 'Concession (₹)',
-                        ),
+                    const SizedBox(height: 10),
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: AppColors.cream,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: AppColors.accent.withValues(alpha: 0.7)),
                       ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            'Requested on Admission Form',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w800,
+                              color: AppColors.primaryDark,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            'Stop: ${app.pickupStopRaw}  ·  Trip: ${app.tripChoice}',
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: AppColors.textPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    DropdownButtonFormField<int>(
+                      isExpanded: true,
+                      initialValue: trips.any((t) => t.id == selectedTripId)
+                          ? selectedTripId
+                          : (trips.isNotEmpty ? trips.first.id : null),
+                      decoration: const InputDecoration(labelText: 'Assign Live Trip'),
+                      items: trips
+                          .map(
+                            (t) => DropdownMenuItem(
+                              value: t.id,
+                              child: Text(
+                                '${t.tripName} · ${t.routeCode} (${t.assignedCount}/${t.effectiveCapacity ?? "∞"})',
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          )
+                          .toList(),
+                      onChanged: approving
+                          ? null
+                          : (v) {
+                              setS(() {
+                                selectedTripId = v;
+                                final ns = stopsForTrip(v);
+                                if (!ns.any((s) => s.id == selectedStopId)) {
+                                  selectedStopId = ns.isNotEmpty ? ns.first.id : null;
+                                  if (ns.isNotEmpty) {
+                                    feeCtrl.text = ns.first.defaultMonthlyFee.toStringAsFixed(0);
+                                  }
+                                }
+                              });
+                            },
+                    ),
+                    const SizedBox(height: 10),
+                    DropdownButtonFormField<int>(
+                      key: ValueKey('approve_stop_$selectedTripId'),
+                      isExpanded: true,
+                      initialValue: safeStopId,
+                      decoration: const InputDecoration(
+                        labelText: 'Assign Live Pickup Stop',
+                      ),
+                      items: visibleStops
+                          .map(
+                            (s) => DropdownMenuItem(
+                              value: s.id,
+                              child: Text(
+                                s.formOptionLabel,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          )
+                          .toList(),
+                      onChanged: approving
+                          ? null
+                          : (v) {
+                              setS(() {
+                                selectedStopId = v;
+                                final match = visibleStops.where((s) => s.id == v).firstOrNull;
+                                if (match != null) {
+                                  feeCtrl.text = match.defaultMonthlyFee.toStringAsFixed(0);
+                                }
+                              });
+                            },
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: feeCtrl,
+                            enabled: !approving,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(
+                              labelText: 'Monthly Fee (₹)',
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: TextField(
+                            controller: concCtrl,
+                            enabled: !approving,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(
+                              labelText: 'Concession (₹)',
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    CheckboxListTile(
+                      value: genDue,
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text(
+                        'Generate current month fee due now',
+                        style: TextStyle(fontSize: 13),
+                      ),
+                      onChanged: approving ? null : (v) => setS(() => genDue = v ?? true),
+                    ),
+                    const SizedBox(height: 10),
+                    ElevatedButton.icon(
+                      icon: approving
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.verified),
+                      label: Text(approving ? 'Approving...' : 'Confirm & Approve'),
+                      onPressed: (approving || selectedTripId == null || safeStopId == null)
+                          ? null
+                          : () async {
+                              setS(() => approving = true);
+                              try {
+                                final out = await ref.read(apiClientProvider).post(
+                                  '/admin/admissions/${app.id}/approve',
+                                  data: {
+                                    'trip_id': selectedTripId,
+                                    'route_stop_id': safeStopId,
+                                    'assigned_monthly_fee':
+                                        double.tryParse(feeCtrl.text) ?? 0,
+                                    'default_concession':
+                                        double.tryParse(concCtrl.text) ?? 0,
+                                    'generate_initial_due': genDue,
+                                  },
+                                ) as Map<String, dynamic>;
+                                if (ctx.mounted) Navigator.pop(ctx, out);
+                              } catch (e) {
+                                if (ctx.mounted) {
+                                  setS(() => approving = false);
+                                  showAppSnack(ctx, e.toString(), isError: true);
+                                }
+                              }
+                            },
                     ),
                   ],
                 ),
-                CheckboxListTile(
-                  value: genDue,
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text(
-                    'Generate current month fee due now',
-                    style: TextStyle(fontSize: 13),
-                  ),
-                  onChanged: (v) => setS(() => genDue = v ?? true),
-                ),
-                const SizedBox(height: 10),
-                ElevatedButton.icon(
-                  icon: const Icon(Icons.verified),
-                  label: const Text('Confirm & Approve'),
-                  onPressed: () async {
-                    try {
-                      final out =
-                          await ref
-                                  .read(apiClientProvider)
-                                  .post(
-                                    '/admin/admissions/${app.id}/approve',
-                                    data: {
-                                      'trip_id': selectedTripId,
-                                      'route_stop_id': selectedStopId,
-                                      'assigned_monthly_fee':
-                                          double.tryParse(feeCtrl.text) ?? 0,
-                                      'default_concession':
-                                          double.tryParse(concCtrl.text) ?? 0,
-                                      'generate_initial_due': genDue,
-                                    },
-                                  )
-                              as Map<String, dynamic>;
-                      if (ctx.mounted) Navigator.pop(ctx, out);
-                    } catch (e) {
-                      if (ctx.mounted) {
-                        showAppSnack(ctx, e.toString(), isError: true);
-                      }
-                    }
-                  },
-                ),
-              ],
+              ),
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
 
@@ -480,6 +580,56 @@ class _AdminAdmissionsScreenState extends ConsumerState<AdminAdmissionsScreen> {
           ],
         ),
       );
+    }
+  }
+
+  Future<void> _editApprovedStudent(AdmissionApplication app) async {
+    final studentId = app.studentId;
+    if (studentId == null) return;
+    try {
+      final data = await ref.read(apiClientProvider).get(
+        '/admin/students',
+        query: {
+          'include_inactive': '1',
+          'q': (app.studentCode != null && app.studentCode!.isNotEmpty)
+              ? app.studentCode!
+              : app.phoneNumber,
+        },
+      ) as Map<String, dynamic>;
+      final items = (data['items'] as List<dynamic>? ?? [])
+          .map((e) => StudentRecord.fromJson(e as Map<String, dynamic>))
+          .toList();
+      final match = items.where((s) => s.id == studentId).firstOrNull;
+      if (!mounted) return;
+      if (match == null) {
+        showAppSnack(context, 'Student record not found. Refreshing list.', isError: true);
+        _load();
+        return;
+      }
+      final saved = await showEditStudentSheet(context, student: match);
+      if (saved && mounted) {
+        await _load();
+      }
+    } catch (e) {
+      if (mounted) showAppSnack(context, e.toString(), isError: true);
+    }
+  }
+
+  Future<void> _deleteApprovedStudent(AdmissionApplication app) async {
+    final studentId = app.studentId;
+    if (studentId == null) return;
+    final isAlreadyInactive =
+        app.studentStatus != null && app.studentStatus != 'APPROVED';
+    final deleted = await confirmAndDeleteStudent(
+      context,
+      ref,
+      studentId: studentId,
+      studentName: app.fullName,
+      studentCode: app.studentCode,
+      isAlreadyInactive: isAlreadyInactive,
+    );
+    if (deleted && mounted) {
+      await _load();
     }
   }
 
@@ -797,6 +947,93 @@ class _AdminAdmissionsScreenState extends ConsumerState<AdminAdmissionsScreen> {
                                               ),
                                             ),
                                           ),
+                                        if (a.status == 'APPROVED' &&
+                                            a.studentId != null) ...[
+                                          const SizedBox(height: 10),
+                                          if (a.studentCode != null &&
+                                              a.studentCode!.isNotEmpty) ...[
+                                            StatusChip(
+                                              label: (a.studentStatus != null &&
+                                                      a.studentStatus != 'APPROVED')
+                                                  ? '${a.studentCode!} · ${a.studentStatus == 'LEFT' ? 'INACTIVE' : a.studentStatus!}'
+                                                  : a.studentCode!,
+                                              fg: (a.studentStatus != null &&
+                                                      a.studentStatus != 'APPROVED')
+                                                  ? AppColors.warning
+                                                  : AppColors.primaryDark,
+                                              bg: (a.studentStatus != null &&
+                                                      a.studentStatus != 'APPROVED')
+                                                  ? AppColors.warningBg
+                                                  : AppColors.cream,
+                                            ),
+                                            const SizedBox(height: 8),
+                                          ],
+                                          Row(
+                                            children: [
+                                              Expanded(
+                                                child: OutlinedButton.icon(
+                                                  style: OutlinedButton.styleFrom(
+                                                    foregroundColor: AppColors.danger,
+                                                    side: const BorderSide(
+                                                      color: AppColors.danger,
+                                                    ),
+                                                  ),
+                                                  onPressed: () =>
+                                                      _deleteApprovedStudent(a),
+                                                  icon: const Icon(
+                                                    Icons.person_off_outlined,
+                                                    size: 18,
+                                                  ),
+                                                  label: Text(
+                                                    (a.studentStatus != null &&
+                                                            a.studentStatus != 'APPROVED')
+                                                        ? l10n.tr('delete')
+                                                        : l10n.tr('inactive_or_delete'),
+                                                  ),
+                                                ),
+                                              ),
+                                              const SizedBox(width: 10),
+                                              Expanded(
+                                                child: ElevatedButton.icon(
+                                                  onPressed: () =>
+                                                      _editApprovedStudent(a),
+                                                  icon: const Icon(
+                                                    Icons.edit_outlined,
+                                                    size: 18,
+                                                  ),
+                                                  label: Text(l10n.tr('edit_student')),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                          if (a.studentStatus == null ||
+                                              a.studentStatus == 'APPROVED') ...[
+                                            const SizedBox(height: 8),
+                                            SizedBox(
+                                              width: double.infinity,
+                                              child: OutlinedButton.icon(
+                                                style: OutlinedButton.styleFrom(
+                                                  foregroundColor: AppColors.success,
+                                                  side: const BorderSide(
+                                                    color: AppColors.success,
+                                                  ),
+                                                ),
+                                                onPressed: () =>
+                                                    confirmAndResendStudentLogin(
+                                                  context,
+                                                  ref,
+                                                  studentId: a.studentId!,
+                                                  studentName: a.fullName,
+                                                  studentCode: a.studentCode,
+                                                ),
+                                                icon: const Icon(Icons.chat, size: 18),
+                                                label: Text(
+                                                  '${l10n.tr('resend_login')} (${l10n.tr('whatsapp')})',
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ],
                                         if (a.status == 'PENDING') ...[
                                           const SizedBox(height: 10),
                                           Row(
@@ -817,7 +1054,7 @@ class _AdminAdmissionsScreenState extends ConsumerState<AdminAdmissionsScreen> {
                                                     Icons.close,
                                                     size: 18,
                                                   ),
-                                                  label: const Text('Reject'),
+                                                  label: Text(l10n.tr('reject')),
                                                 ),
                                               ),
                                               const SizedBox(width: 10),
@@ -834,7 +1071,7 @@ class _AdminAdmissionsScreenState extends ConsumerState<AdminAdmissionsScreen> {
                                                     Icons.check,
                                                     size: 18,
                                                   ),
-                                                  label: const Text('Approve'),
+                                                  label: Text(l10n.tr('approve')),
                                                 ),
                                               ),
                                             ],
@@ -1173,6 +1410,99 @@ class _FormBuilderScreenState extends ConsumerState<_FormBuilderScreen> {
     super.dispose();
   }
 
+  Future<void> _importFromRoute() async {
+    try {
+      final fleet = await ref.read(fleetOverviewProvider.future);
+      final routes = (fleet['routes'] as List<dynamic>? ?? [])
+          .cast<Map<String, dynamic>>();
+      final stops = (fleet['stops'] as List<dynamic>? ?? [])
+          .map((e) => RouteStop.fromJson(e as Map<String, dynamic>))
+          .toList();
+      final trips = (fleet['trips'] as List<dynamic>? ?? [])
+          .map((e) => TripModel.fromJson(e as Map<String, dynamic>))
+          .toList();
+
+      if (routes.isEmpty) {
+        if (mounted) {
+          showAppSnack(
+            context,
+            'No routes found yet. Create a route in Bus Routes & Trips first.',
+            isError: true,
+          );
+        }
+        return;
+      }
+      if (!mounted) return;
+      final selectedRouteId = await showDialog<int>(
+        context: context,
+        builder: (ctx) => SimpleDialog(
+          title: const Text('Copy Stops & Trips from Route'),
+          children: [
+            for (final r in routes)
+              SimpleDialogOption(
+                onPressed: () => Navigator.pop(ctx, (r['id'] as num).toInt()),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${r['route_code']} · ${r['route_name']}',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 14,
+                        ),
+                      ),
+                      Text(
+                        '${stops.where((s) => s.routeId == (r['id'] as num).toInt()).length} stops · ${trips.where((t) => t.routeId == (r['id'] as num).toInt()).length} trips (one-time copy)',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ),
+      );
+      if (selectedRouteId == null || !mounted) return;
+
+      final routeStops = stops
+          .where((s) => s.routeId == selectedRouteId)
+          .toList()
+        ..sort((a, b) => a.stopOrder.compareTo(b.stopOrder));
+      final routeTrips = trips.where((t) => t.routeId == selectedRouteId).toList();
+
+      setState(() {
+        if (routeStops.isNotEmpty) {
+          for (final r in _stopRows) {
+            r.controller.dispose();
+          }
+          _stopRows
+            ..clear()
+            ..addAll(routeStops.map((s) => _OptionRow(text: s.formOptionLabel)));
+        }
+        if (routeTrips.isNotEmpty) {
+          for (final r in _tripRows) {
+            r.controller.dispose();
+          }
+          _tripRows
+            ..clear()
+            ..addAll(routeTrips.map((t) => _OptionRow(text: t.tripName)));
+        }
+      });
+
+      showAppSnack(
+        context,
+        'Copied ${routeStops.length} stop(s) & ${routeTrips.length} trip(s). Editing this form will NOT change live routes.',
+      );
+    } catch (e) {
+      if (mounted) showAppSnack(context, e.toString(), isError: true);
+    }
+  }
+
   Future<void> _save() async {
     final title = _titleCtrl.text.trim();
     if (title.length < 2) {
@@ -1181,7 +1511,7 @@ class _FormBuilderScreenState extends ConsumerState<_FormBuilderScreen> {
     }
 
     final stops = _stopRows
-        .map((r) => {'id': r.id, 'label': r.controller.text.trim()})
+        .map((r) => {'label': r.controller.text.trim()})
         .where((m) => (m['label'] as String).isNotEmpty)
         .toList();
     if (stops.isEmpty) {
@@ -1190,7 +1520,7 @@ class _FormBuilderScreenState extends ConsumerState<_FormBuilderScreen> {
     }
 
     final trips = _tripRows
-        .map((r) => {'id': r.id, 'trip_name': r.controller.text.trim()})
+        .map((r) => {'trip_name': r.controller.text.trim()})
         .where((m) => (m['trip_name'] as String).isNotEmpty)
         .toList();
     if (trips.isEmpty) {
@@ -1219,8 +1549,8 @@ class _FormBuilderScreenState extends ConsumerState<_FormBuilderScreen> {
         showAppSnack(
           context,
           ex == null
-              ? 'Form created! Trips & stops added automatically.'
-              : 'Form saved! Trips & stops updated.',
+              ? 'Form created! Live routes and trips were not modified.'
+              : 'Form saved! Live routes and trips remain unchanged.',
         );
         Navigator.of(context).pop(true);
       }
@@ -1394,10 +1724,46 @@ class _FormBuilderScreenState extends ConsumerState<_FormBuilderScreen> {
               ],
             ),
           ),
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: AppColors.cream.withValues(alpha: 0.7),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: AppColors.accent.withValues(alpha: 0.6)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.info_outline, size: 17, color: AppColors.primary),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Standalone form: changes here do NOT alter live bus routes, stops, or trips.',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.primaryDark,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: _importFromRoute,
+                  icon: const Icon(Icons.download_outlined, size: 18),
+                  label: Text(l10n.tr('import_from_route')),
+                ),
+              ],
+            ),
+          ),
           const SizedBox(height: 12),
           _buildOptionCard(
             title: 'PICK UP (STOP)',
-            subtitle: l10n.tr('stops_builder_hint'),
+            subtitle: 'Form dropdown options only (independent from live routes).',
             rows: _stopRows,
             hintPrefix: 'Stop',
             addLabel: l10n.tr('add_stop_opt'),

@@ -197,6 +197,26 @@ final class FcmService
             $handles = [];
 
             foreach ($chunk as $idx => $job) {
+                $notifKey = isset($job['data']['notification_id']) && $job['data']['notification_id'] !== ''
+                    ? 'vrt_' . $job['data']['notification_id']
+                    : null;
+
+                $androidNotif = [
+                    'channel_id'            => 'vr_travels_alerts',
+                    'sound'                 => 'default',
+                    'default_sound'         => true,
+                    'notification_priority' => 'PRIORITY_MAX',
+                    'visibility'            => 'PUBLIC',
+                ];
+                $apnsHeaders = [
+                    'apns-push-type' => 'alert',
+                    'apns-priority'  => '10',
+                ];
+                if ($notifKey !== null) {
+                    $androidNotif['tag'] = $notifKey;
+                    $apnsHeaders['apns-collapse-id'] = $notifKey;
+                }
+
                 $payload = [
                     'message' => [
                         'token'        => $job['fcm_token'],
@@ -206,21 +226,12 @@ final class FcmService
                         ],
                         'data'    => $job['data'],
                         'android' => [
-                            'priority' => 'HIGH',
-                            'ttl'      => '86400s',
-                            'notification' => [
-                                'channel_id'            => 'vr_travels_alerts',
-                                'sound'                 => 'default',
-                                'default_sound'         => true,
-                                'notification_priority' => 'PRIORITY_MAX',
-                                'visibility'            => 'PUBLIC',
-                            ],
+                            'priority'     => 'HIGH',
+                            'ttl'          => '86400s',
+                            'notification' => $androidNotif,
                         ],
                         'apns' => [
-                            'headers' => [
-                                'apns-push-type' => 'alert',
-                                'apns-priority'  => '10',
-                            ],
+                            'headers' => $apnsHeaders,
                             'payload' => [
                                 'aps' => [
                                     'sound'             => 'default',

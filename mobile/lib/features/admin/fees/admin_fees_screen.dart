@@ -1,27 +1,35 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
+import '../../../core/l10n/app_l10n.dart';
 import '../../../core/models/models.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/file_downloader.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/common_widgets.dart';
 import '../../auth/auth_provider.dart';
+import '../widgets/edit_student_sheet.dart';
 
-const List<String> _monthNames = [
-  'January',
-  'February',
-  'March',
-  'April',
-  'May',
-  'June',
-  'July',
-  'August',
-  'September',
-  'October',
-  'November',
-  'December',
+const List<({int month, String name})> _feeAyMonths = [
+  (month: 4, name: 'April'),
+  (month: 5, name: 'May'),
+  (month: 6, name: 'June'),
+  (month: 7, name: 'July'),
+  (month: 8, name: 'August'),
+  (month: 9, name: 'September'),
+  (month: 10, name: 'October'),
+  (month: 11, name: 'November'),
+  (month: 12, name: 'December'),
+  (month: 1, name: 'January'),
+  (month: 2, name: 'February'),
+  (month: 3, name: 'March'),
 ];
+
+int _feeAyStart(DateTime dt) => dt.month >= 4 ? dt.year : dt.year - 1;
+String _feeAyLabel(int startYear) =>
+    '$startYear-${((startYear + 1) % 100).toString().padLeft(2, '0')}';
+String _feeYmForAy(int startYear, int month) =>
+    '${month >= 4 ? startYear : startYear + 1}-${month.toString().padLeft(2, '0')}';
 
 class AdminFeesScreen extends ConsumerStatefulWidget {
   const AdminFeesScreen({super.key});
@@ -32,16 +40,126 @@ class AdminFeesScreen extends ConsumerStatefulWidget {
 
 class _AdminFeesScreenState extends ConsumerState<AdminFeesScreen> {
   final _uuid = const Uuid();
+  int _activeSection = 0; // 0 = Fee Entry, 1 = Other Income
   bool _loading = true;
+  bool _loadingOtherIncome = false;
   String? _error;
+  String? _otherIncomeError;
   String _search = '';
   List<StudentRecord> _students = [];
   List<FeePayment> _recentPayments = [];
+  List<OtherIncomeItem> _otherIncomeItems = [];
+  double _otherIncomeTotal = 0;
+  int _otherIncomeCount = 0;
 
   @override
   void initState() {
     super.initState();
     _load();
+    _loadOtherIncome();
+  }
+
+  Future<void> _loadOtherIncome() async {
+    setState(() {
+      _loadingOtherIncome = true;
+      _otherIncomeError = null;
+    });
+    try {
+      final data = await ref.read(apiClientProvider).get('/admin/other-income')
+          as Map<String, dynamic>;
+      _otherIncomeItems = (data['items'] as List<dynamic>? ?? [])
+          .map((e) => OtherIncomeItem.fromJson(e as Map<String, dynamic>))
+          .toList();
+      _otherIncomeTotal = (data['total_posted'] as num?)?.toDouble() ?? 0;
+      _otherIncomeCount = (data['posted_count'] as num?)?.toInt() ?? 0;
+    } catch (e) {
+      _otherIncomeError = e.toString();
+    } finally {
+      if (mounted) setState(() => _loadingOtherIncome = false);
+    }
+  }
+
+  Future<void> _openAddOtherIncomeSheet() async {
+    final saved = await showModalBottomSheet<OtherIncomeItem>(
+      context: context,
+      isScrollControlled: true,
+      isDismissible: false,
+      enableDrag: false,
+      builder: (_) => _AddOtherIncomeSheet(idempotencyKey: _uuid.v4()),
+    );
+    if (saved != null && mounted) {
+      await _loadOtherIncome();
+      if (!mounted) return;
+      showAppSnack(
+        context,
+        'Other income added: ${Formatters.money(saved.amount, decimals: false)}',
+      );
+    }
+  }
+
+  Future<void> _openOtherIncomeDetail(OtherIncomeItem item) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => _OtherIncomeDetailSheet(
+        item: item,
+        onVoid: item.status == 'POSTED' ? () => _voidOtherIncome(item) : null,
+      ),
+    );
+  }
+
+  Future<void> _voidOtherIncome(OtherIncomeItem item) async {
+    final reasonCtrl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Void Other Income?'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '${item.tripDescription} (${Formatters.money(item.amount, decimals: false)})',
+              style: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: reasonCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Reason for voiding (required)',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: AppColors.danger),
+            onPressed: () async {
+              final reason = reasonCtrl.text.trim();
+              if (reason.isEmpty) {
+                showAppSnack(ctx, 'Enter a reason to void.', isError: true);
+                return;
+              }
+              try {
+                await ref.read(apiClientProvider).post(
+                  '/admin/other-income/${item.id}/void',
+                  data: {'reason': reason},
+                );
+                if (ctx.mounted) Navigator.pop(ctx, true);
+              } catch (e) {
+                if (ctx.mounted) showAppSnack(ctx, e.toString(), isError: true);
+              }
+            },
+            child: const Text('Void Entry'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) _loadOtherIncome();
   }
 
   Future<void> _load() async {
@@ -267,208 +385,551 @@ class _AdminFeesScreenState extends ConsumerState<AdminFeesScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppL10n(ref.watch(appLanguageProvider));
+    final showFeeFab = _activeSection == 0 && _students.isNotEmpty;
+    final showOtherFab = _activeSection == 1;
+
     return Scaffold(
       backgroundColor: Colors.transparent,
-      floatingActionButton: _students.isNotEmpty
+      floatingActionButton: showFeeFab
           ? FloatingActionButton.extended(
               onPressed: () => _openManualFeeSheet(),
               backgroundColor: AppColors.accent,
               foregroundColor: Colors.white,
               icon: const Icon(Icons.add),
-              label: const Text('Add Fee'),
+              label: Text(l10n.tr('add_fee')),
             )
-          : null,
-      body: DefaultTabController(
-        length: 2,
-        child: Column(
-          children: [
-            Container(
-              color: Colors.white,
-              child: const TabBar(
-                indicatorColor: AppColors.accent,
-                labelColor: AppColors.primary,
-                tabs: [
-                  Tab(text: 'Approved Students'),
-                  Tab(text: 'Recent Payments'),
-                ],
+          : (showOtherFab
+              ? FloatingActionButton.extended(
+                  onPressed: _openAddOtherIncomeSheet,
+                  backgroundColor: AppColors.primary,
+                  foregroundColor: Colors.white,
+                  icon: const Icon(Icons.add),
+                  label: Text(l10n.tr('add_trip_income')),
+                )
+              : null),
+      body: Column(
+        children: [
+          // Top 2-section switcher: Fee Entry | Other Income
+          Container(
+            width: double.infinity,
+            color: Colors.white,
+            padding: const EdgeInsets.fromLTRB(14, 10, 14, 8),
+            child: SegmentedButton<int>(
+              showSelectedIcon: false,
+              segments: [
+                ButtonSegment<int>(
+                  value: 0,
+                  icon: const Icon(Icons.school_outlined, size: 18),
+                  label: Text(l10n.tr('fee_entry')),
+                ),
+                ButtonSegment<int>(
+                  value: 1,
+                  icon: const Icon(Icons.directions_bus_outlined, size: 18),
+                  label: Text(l10n.tr('other_income')),
+                ),
+              ],
+              selected: {_activeSection},
+              onSelectionChanged: (sel) {
+                final next = sel.first;
+                setState(() => _activeSection = next);
+                if (next == 1) _loadOtherIncome();
+              },
+              style: ButtonStyle(
+                backgroundColor: WidgetStateProperty.resolveWith(
+                  (states) => states.contains(WidgetState.selected)
+                      ? AppColors.primary
+                      : AppColors.canvas,
+                ),
+                foregroundColor: WidgetStateProperty.resolveWith(
+                  (states) => states.contains(WidgetState.selected)
+                      ? Colors.white
+                      : AppColors.primaryDark,
+                ),
               ),
             ),
-            Expanded(
-              child: _loading
-                  ? const Center(child: CircularProgressIndicator())
-                  : _error != null
-                      ? ErrorState(message: _error!, onRetry: _load)
-                      : TabBarView(
-                          children: [
-                            Column(
-                              children: [
-                                Padding(
-                                  padding: const EdgeInsets.fromLTRB(14, 12, 14, 6),
-                                  child: Row(
-                                    children: [
-                                      Expanded(
-                                        child: TextField(
-                                          decoration: const InputDecoration(
-                                            hintText: 'Search approved students...',
-                                            prefixIcon: Icon(Icons.search),
-                                            isDense: true,
-                                          ),
-                                          onChanged: (v) {
-                                            _search = v.trim();
-                                            _load();
-                                          },
-                                        ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      FilledButton.tonalIcon(
-                                        onPressed: _generateMonthlyDues,
-                                        icon: const Icon(Icons.event_repeat, size: 17),
-                                        label: const Text('Gen Dues'),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                const Padding(
-                                  padding: EdgeInsets.symmetric(horizontal: 14, vertical: 2),
-                                  child: Row(
-                                    children: [
-                                      Icon(Icons.verified_user, size: 14, color: AppColors.success),
-                                      SizedBox(width: 6),
-                                      Text(
-                                        'Only students with APPROVED admissions are shown here.',
-                                        style: TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                Expanded(
-                                  child: _students.isEmpty
-                                      ? const EmptyState(
-                                          icon: Icons.school_outlined,
-                                          title: 'No approved students yet',
-                                          message: 'Approve an admission form first to record fees.',
-                                        )
-                                      : RefreshIndicator(
-                                          onRefresh: _load,
-                                          child: ListView.separated(
-                                            padding: const EdgeInsets.fromLTRB(14, 10, 14, 88),
-                                            itemCount: _students.length,
-                                            separatorBuilder: (_, _) => const SizedBox(height: 10),
-                                            itemBuilder: (_, idx) {
-                                              final s = _students[idx];
-                                              return Card(
-                                                child: Padding(
-                                                  padding: const EdgeInsets.all(12),
-                                                  child: Column(
-                                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                                    children: [
-                                                      Row(
-                                                        children: [
-                                                          Expanded(
-                                                            child: Text(
-                                                              s.fullName,
-                                                              style: const TextStyle(
-                                                                fontWeight: FontWeight.w800,
-                                                                fontSize: 15,
+          ),
+          Expanded(
+            child: _activeSection == 1
+                ? _buildOtherIncomeSection()
+                : DefaultTabController(
+                    length: 2,
+                    child: Column(
+                      children: [
+                        Container(
+                          color: Colors.white,
+                          child: TabBar(
+                            indicatorColor: AppColors.accent,
+                            labelColor: AppColors.primary,
+                            tabs: [
+                              Tab(text: l10n.tr('approved_students')),
+                              Tab(text: l10n.tr('recent_payments')),
+                            ],
+                          ),
+                        ),
+                        Expanded(
+                          child: _loading
+                              ? const Center(child: CircularProgressIndicator())
+                              : _error != null
+                                  ? ErrorState(message: _error!, onRetry: _load)
+                                  : TabBarView(
+                                      children: [
+                                        Column(
+                                          children: [
+                                            Padding(
+                                              padding: const EdgeInsets.fromLTRB(14, 12, 14, 6),
+                                              child: Row(
+                                                children: [
+                                                  Expanded(
+                                                    child: TextField(
+                                                      decoration: InputDecoration(
+                                                        hintText: l10n.tr('search_approved_students'),
+                                                        prefixIcon: const Icon(Icons.search),
+                                                        isDense: true,
+                                                      ),
+                                                      onChanged: (v) {
+                                                        _search = v.trim();
+                                                        _load();
+                                                      },
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 8),
+                                                  FilledButton.tonalIcon(
+                                                    onPressed: _generateMonthlyDues,
+                                                    icon: const Icon(Icons.event_repeat, size: 17),
+                                                    label: Text(l10n.tr('gen_dues')),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                            Padding(
+                                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+                                              child: Row(
+                                                children: [
+                                                  const Icon(Icons.verified_user, size: 14, color: AppColors.success),
+                                                  const SizedBox(width: 6),
+                                                  Expanded(
+                                                    child: Text(
+                                                      l10n.tr('only_approved_shown'),
+                                                      style: const TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                            Expanded(
+                                              child: _students.isEmpty
+                                                  ? EmptyState(
+                                                      icon: Icons.school_outlined,
+                                                      title: l10n.tr('no_approved_students'),
+                                                      message: l10n.tr('approve_first_for_fees'),
+                                                    )
+                                                  : RefreshIndicator(
+                                                      onRefresh: _load,
+                                                      child: ListView.separated(
+                                                        padding: const EdgeInsets.fromLTRB(14, 10, 14, 88),
+                                                        itemCount: _students.length,
+                                                        separatorBuilder: (_, _) => const SizedBox(height: 10),
+                                                        itemBuilder: (_, idx) {
+                                                          final s = _students[idx];
+                                                          return Card(
+                                                            child: Padding(
+                                                              padding: const EdgeInsets.all(12),
+                                                              child: Column(
+                                                                crossAxisAlignment: CrossAxisAlignment.start,
+                                                                children: [
+                                                                  Row(
+                                                                    children: [
+                                                                      Expanded(
+                                                                        child: Text(
+                                                                          s.fullName,
+                                                                          style: const TextStyle(
+                                                                            fontWeight: FontWeight.w800,
+                                                                            fontSize: 15,
+                                                                          ),
+                                                                        ),
+                                                                      ),
+                                                                      Text(
+                                                                        '${Formatters.money(s.assignedMonthlyFee, decimals: false)}/mo',
+                                                                        style: const TextStyle(
+                                                                          fontWeight: FontWeight.w700,
+                                                                          color: AppColors.primary,
+                                                                        ),
+                                                                      ),
+                                                                    ],
+                                                                  ),
+                                                                  const SizedBox(height: 4),
+                                                                  Text(
+                                                                    '${s.department} · ${s.tripName ?? "No Trip"} · ${s.stopLabel ?? ""}',
+                                                                    style: const TextStyle(
+                                                                      fontSize: 12,
+                                                                      color: AppColors.textSecondary,
+                                                                    ),
+                                                                  ),
+                                                                  const SizedBox(height: 10),
+                                                                  Row(
+                                                                    children: [
+                                                                      Expanded(
+                                                                        child: ElevatedButton.icon(
+                                                                          onPressed: () => _openManualFeeSheet(preselectedStudent: s),
+                                                                          icon: const Icon(Icons.payments_outlined, size: 17),
+                                                                          label: Text(l10n.tr('record_fee')),
+                                                                        ),
+                                                                      ),
+                                                                      const SizedBox(width: 8),
+                                                                      OutlinedButton.icon(
+                                                                        onPressed: () => _openAdjustment(s),
+                                                                        icon: const Icon(Icons.tune, size: 16),
+                                                                        label: Text(l10n.tr('adjust')),
+                                                                      ),
+                                                                      PopupMenuButton<String>(
+                                                                        tooltip: l10n.tr('edit_student'),
+                                                                        icon: const Icon(Icons.more_vert),
+                                                                        onSelected: (action) async {
+                                                                          if (action == 'edit') {
+                                                                            final saved = await showEditStudentSheet(
+                                                                              context,
+                                                                              student: s,
+                                                                            );
+                                                                            if (saved && mounted) _load();
+                                                                          } else if (action == 'resend_login') {
+                                                                            await confirmAndResendStudentLogin(
+                                                                              context,
+                                                                              ref,
+                                                                              studentId: s.id,
+                                                                              studentName: s.fullName,
+                                                                              studentCode: s.studentCode,
+                                                                            );
+                                                                          } else if (action == 'inactive') {
+                                                                            final changed = await confirmAndMarkStudentInactive(
+                                                                              context,
+                                                                              ref,
+                                                                              studentId: s.id,
+                                                                              studentName: s.fullName,
+                                                                              studentCode: s.studentCode,
+                                                                            );
+                                                                            if (changed && mounted) _load();
+                                                                          } else if (action == 'delete') {
+                                                                            final deleted = await confirmAndDeleteStudent(
+                                                                              context,
+                                                                              ref,
+                                                                              studentId: s.id,
+                                                                              studentName: s.fullName,
+                                                                              studentCode: s.studentCode,
+                                                                            );
+                                                                            if (deleted && mounted) _load();
+                                                                          }
+                                                                        },
+                                                                        itemBuilder: (_) => [
+                                                                          PopupMenuItem(
+                                                                            value: 'edit',
+                                                                            child: Row(
+                                                                              children: [
+                                                                                const Icon(Icons.edit_outlined, size: 18),
+                                                                                const SizedBox(width: 8),
+                                                                                Text(l10n.tr('edit_student')),
+                                                                              ],
+                                                                            ),
+                                                                          ),
+                                                                          PopupMenuItem(
+                                                                            value: 'resend_login',
+                                                                            child: Row(
+                                                                              children: [
+                                                                                const Icon(Icons.chat, size: 18, color: AppColors.success),
+                                                                                const SizedBox(width: 8),
+                                                                                Text(
+                                                                                  l10n.tr('resend_login'),
+                                                                                  style: const TextStyle(color: AppColors.success),
+                                                                                ),
+                                                                              ],
+                                                                            ),
+                                                                          ),
+                                                                          PopupMenuItem(
+                                                                            value: 'inactive',
+                                                                            child: Row(
+                                                                              children: [
+                                                                                const Icon(Icons.person_off_outlined, size: 18, color: AppColors.warning),
+                                                                                const SizedBox(width: 8),
+                                                                                Text(
+                                                                                  l10n.tr('mark_inactive'),
+                                                                                  style: const TextStyle(color: AppColors.warning),
+                                                                                ),
+                                                                              ],
+                                                                            ),
+                                                                          ),
+                                                                          PopupMenuItem(
+                                                                            value: 'delete',
+                                                                            child: Row(
+                                                                              children: [
+                                                                                const Icon(Icons.delete_outline, size: 18, color: AppColors.danger),
+                                                                                const SizedBox(width: 8),
+                                                                                Text(
+                                                                                  l10n.tr('delete_student'),
+                                                                                  style: const TextStyle(color: AppColors.danger),
+                                                                                ),
+                                                                              ],
+                                                                            ),
+                                                                          ),
+                                                                        ],
+                                                                      ),
+                                                                    ],
+                                                                  ),
+                                                                ],
                                                               ),
                                                             ),
-                                                          ),
-                                                          Text(
-                                                            '${Formatters.money(s.assignedMonthlyFee, decimals: false)}/mo',
-                                                            style: const TextStyle(
-                                                              fontWeight: FontWeight.w700,
-                                                              color: AppColors.primary,
-                                                            ),
-                                                          ),
-                                                        ],
+                                                          );
+                                                        },
                                                       ),
-                                                      const SizedBox(height: 4),
-                                                      Text(
-                                                        '${s.department} · ${s.tripName ?? "No Trip"} · ${s.stopLabel ?? ""}',
-                                                        style: const TextStyle(
-                                                          fontSize: 12,
-                                                          color: AppColors.textSecondary,
-                                                        ),
-                                                      ),
-                                                      const SizedBox(height: 10),
-                                                      Row(
-                                                        children: [
-                                                          Expanded(
-                                                            child: ElevatedButton.icon(
-                                                              onPressed: () => _openManualFeeSheet(preselectedStudent: s),
-                                                              icon: const Icon(Icons.payments_outlined, size: 17),
-                                                              label: const Text('Record Fee'),
-                                                            ),
-                                                          ),
-                                                          const SizedBox(width: 8),
-                                                          OutlinedButton.icon(
-                                                            onPressed: () => _openAdjustment(s),
-                                                            icon: const Icon(Icons.tune, size: 16),
-                                                            label: const Text('Adjust'),
-                                                          ),
-                                                        ],
-                                                      ),
-                                                    ],
-                                                  ),
-                                                ),
-                                              );
-                                            },
-                                          ),
+                                                    ),
+                                            ),
+                                          ],
                                         ),
-                                ),
-                              ],
-                            ),
-                            _recentPayments.isEmpty
-                                ? const EmptyState(
-                                    icon: Icons.receipt_long_outlined,
-                                    title: 'No fee payments yet',
-                                  )
-                                : RefreshIndicator(
-                                    onRefresh: _load,
-                                    child: ListView.separated(
-                                      padding: const EdgeInsets.fromLTRB(14, 14, 14, 88),
-                                      itemCount: _recentPayments.length,
-                                      separatorBuilder: (_, _) => const SizedBox(height: 10),
-                                      itemBuilder: (context, idx) {
-                                        final p = _recentPayments[idx];
-                                        return Card(
-                                          child: ListTile(
-                                            title: Text(
-                                              p.studentName ?? 'Student',
-                                              style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14.5),
-                                            ),
-                                            subtitle: Text(
-                                              '${p.billingMonth != null ? "${Formatters.monthLabel(p.billingMonth)} · " : ""}${p.paymentMode} · ${Formatters.date(p.paymentDate)}\n${p.receiptNo}',
-                                              style: const TextStyle(fontSize: 12),
-                                            ),
-                                            isThreeLine: true,
-                                            trailing: Column(
-                                              mainAxisAlignment: MainAxisAlignment.center,
-                                              crossAxisAlignment: CrossAxisAlignment.end,
-                                              children: [
-                                                Text(
-                                                  Formatters.money(p.amount, decimals: false),
-                                                  style: TextStyle(
-                                                    fontWeight: FontWeight.w800,
-                                                    color: p.status == 'VOIDED'
-                                                        ? AppColors.textSecondary
-                                                        : AppColors.success,
-                                                  ),
+                                        _recentPayments.isEmpty
+                                            ? EmptyState(
+                                                icon: Icons.receipt_long_outlined,
+                                                title: l10n.tr('no_fee_payments'),
+                                              )
+                                            : RefreshIndicator(
+                                                onRefresh: _load,
+                                                child: ListView.separated(
+                                                  padding: const EdgeInsets.fromLTRB(14, 14, 14, 88),
+                                                  itemCount: _recentPayments.length,
+                                                  separatorBuilder: (_, _) => const SizedBox(height: 10),
+                                                  itemBuilder: (context, idx) {
+                                                    final p = _recentPayments[idx];
+                                                    return Card(
+                                                      child: ListTile(
+                                                        title: Text(
+                                                          p.studentName ?? 'Student',
+                                                          style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14.5),
+                                                        ),
+                                                        subtitle: Text(
+                                                          '${p.billingMonth != null ? "${Formatters.monthLabel(p.billingMonth)} · " : ""}${p.paymentMode} · ${Formatters.date(p.paymentDate)}\n${p.receiptNo}',
+                                                          style: const TextStyle(fontSize: 12),
+                                                        ),
+                                                        isThreeLine: true,
+                                                        trailing: Column(
+                                                          mainAxisAlignment: MainAxisAlignment.center,
+                                                          crossAxisAlignment: CrossAxisAlignment.end,
+                                                          children: [
+                                                            Text(
+                                                              Formatters.money(p.amount, decimals: false),
+                                                              style: TextStyle(
+                                                                fontWeight: FontWeight.w800,
+                                                                color: p.status == 'VOIDED'
+                                                                    ? AppColors.textSecondary
+                                                                    : AppColors.success,
+                                                              ),
+                                                            ),
+                                                            StatusChip.forStatus(p.status),
+                                                          ],
+                                                        ),
+                                                        onTap: () => _openPaymentViewSheet(p),
+                                                      ),
+                                                    );
+                                                  },
                                                 ),
-                                                StatusChip.forStatus(p.status),
-                                              ],
-                                            ),
-                                            onTap: () => _openPaymentViewSheet(p),
-                                          ),
-                                        );
-                                      },
+                                              ),
+                                      ],
                                     ),
-                                  ),
+                        ),
+                      ],
+                    ),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildOtherIncomeSection() {
+    if (_loadingOtherIncome) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_otherIncomeError != null) {
+      return ErrorState(
+        message: _otherIncomeError!,
+        onRetry: _loadOtherIncome,
+      );
+    }
+
+    return RefreshIndicator(
+      onRefresh: _loadOtherIncome,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 92),
+        children: [
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: AppColors.primary,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Row(
+              children: [
+                const CircleAvatar(
+                  radius: 22,
+                  backgroundColor: AppColors.accentGold,
+                  child: Icon(Icons.directions_bus, color: AppColors.primaryDark),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Total Other Income',
+                        style: TextStyle(
+                          color: Colors.white70,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Text(
+                        Formatters.money(_otherIncomeTotal, decimals: false),
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 24,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Text(
+                    '$_otherIncomeCount trip(s)',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 12,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          if (_otherIncomeItems.isEmpty)
+            const Padding(
+              padding: EdgeInsets.only(top: 40),
+              child: EmptyState(
+                icon: Icons.directions_bus_outlined,
+                title: 'No other trip income added yet',
+                message: 'Tap "Add Trip Income" below to log extra or private trip income.',
+              ),
+            )
+          else
+            for (final item in _otherIncomeItems)
+              Card(
+                margin: const EdgeInsets.only(bottom: 10),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(14),
+                  onTap: () => _openOtherIncomeDetail(item),
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              child: Text(
+                                item.tripDescription,
+                                style: const TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w800,
+                                  color: AppColors.primaryDark,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              Formatters.money(item.amount, decimals: false),
+                              style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w800,
+                                color: item.status == 'VOIDED'
+                                    ? AppColors.textSecondary
+                                    : AppColors.success,
+                                decoration: item.status == 'VOIDED'
+                                    ? TextDecoration.lineThrough
+                                    : null,
+                              ),
+                            ),
                           ],
                         ),
+                        const SizedBox(height: 6),
+                        Row(
+                          children: [
+                            Text(
+                              '${Formatters.date(item.incomeDate)} · ${item.paymentMode}',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: AppColors.textSecondary,
+                              ),
+                            ),
+                            const Spacer(),
+                            StatusChip.forStatus(item.status),
+                          ],
+                        ),
+                        if ((item.vehicleNumber?.isNotEmpty ?? false) ||
+                            item.tripKms != null ||
+                            (item.driverName?.isNotEmpty ?? false)) ...[
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              if (item.vehicleNumber?.isNotEmpty ?? false)
+                                _miniMetaChip(Icons.directions_bus, item.vehicleNumber!),
+                              if (item.tripKms != null)
+                                _miniMetaChip(
+                                  Icons.route,
+                                  '${item.tripKms!.toStringAsFixed(item.tripKms! % 1 == 0 ? 0 : 1)} km',
+                                ),
+                              if (item.driverName?.isNotEmpty ?? false)
+                                _miniMetaChip(Icons.person_outline, item.driverName!),
+                            ],
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+        ],
+      ),
+    );
+  }
+
+  Widget _miniMetaChip(IconData icon, String label) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: AppColors.cream,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 13, color: AppColors.primary),
+          const SizedBox(width: 4),
+          Text(
+            label,
+            style: const TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              color: AppColors.primaryDark,
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -476,8 +937,8 @@ class _AdminFeesScreenState extends ConsumerState<AdminFeesScreen> {
 
 /// Multi-month checkbox Fee Entry sheet:
 /// - Displays Student Name (never ID code)
-/// - Already-PAID months stay CHECKED & LOCKED (cannot be unchecked!)
-/// - New selected unpaid months are submitted cleanly to the backend
+/// - All month checkboxes can be freely selected or deselected by Admin
+/// - Shows existing due status badge (PAID / PARTIAL / UNPAID / WAIVED) as a guide
 class _RecordMultiMonthFeeSheet extends ConsumerStatefulWidget {
   final List<StudentRecord> students;
   final StudentRecord initialStudent;
@@ -497,8 +958,7 @@ class _RecordMultiMonthFeeSheet extends ConsumerStatefulWidget {
 class _RecordMultiMonthFeeSheetState
     extends ConsumerState<_RecordMultiMonthFeeSheet> {
   late StudentRecord _student;
-  late int _year;
-  final Set<String> _paidMonths = {}; // LOCKED checked — cannot be unchecked!
+  late int _ayStartYear;
   final Set<String> _selectedNewMonths = {};
   Map<String, String> _dueStatusByYm = {};
   bool _loadingDues = false;
@@ -515,7 +975,7 @@ class _RecordMultiMonthFeeSheetState
     super.initState();
     final now = DateTime.now();
     _student = widget.initialStudent;
-    _year = now.year;
+    _ayStartYear = _feeAyStart(now);
     _amountCtrl = TextEditingController(
       text: _student.assignedMonthlyFee > 0
           ? _student.assignedMonthlyFee.toStringAsFixed(0)
@@ -535,7 +995,6 @@ class _RecordMultiMonthFeeSheetState
   Future<void> _fetchStudentDueStatuses(int studentId) async {
     setState(() {
       _loadingDues = true;
-      _paidMonths.clear();
       _selectedNewMonths.clear();
       _dueStatusByYm = {};
     });
@@ -545,27 +1004,20 @@ class _RecordMultiMonthFeeSheetState
           .get('/admin/fees/students/$studentId') as Map<String, dynamic>;
       final dues = (data['dues'] as List<dynamic>? ?? []).cast<Map<String, dynamic>>();
       final map = <String, String>{};
-      final paidSet = <String>{};
       for (final d in dues) {
         final rawMonth = d['billing_month']?.toString() ?? '';
         if (rawMonth.length >= 7) {
           final ym = rawMonth.substring(0, 7);
           final status = d['status']?.toString() ?? 'UNPAID';
           map[ym] = status;
-          if (status == 'PAID') {
-            paidSet.add(ym);
-          }
         }
       }
       if (mounted) {
         final currentYm = Formatters.ym(DateTime.now());
         setState(() {
           _dueStatusByYm = map;
-          _paidMonths
-            ..clear()
-            ..addAll(paidSet);
-          // Pre-check current month ONLY if not already paid
-          if (!paidSet.contains(currentYm)) {
+          // Pre-check current month only if not already paid; Admin can toggle any month freely.
+          if (map[currentYm] != 'PAID') {
             _selectedNewMonths.add(currentYm);
           }
         });
@@ -579,8 +1031,29 @@ class _RecordMultiMonthFeeSheetState
     }
   }
 
-  String _ymKey(int monthIndex1Based) =>
-      '$_year-${monthIndex1Based.toString().padLeft(2, '0')}';
+  void _changeAcademicYear(int delta) {
+    final nextStart = _ayStartYear + delta;
+    // Remap selected months to the new Academic Year so prior-year months never leak over!
+    final remapped = <String>{};
+    for (final ym in _selectedNewMonths) {
+      final parts = ym.split('-');
+      if (parts.length == 2) {
+        final m = int.tryParse(parts[1]);
+        if (m != null && m >= 1 && m <= 12) {
+          remapped.add(_feeYmForAy(nextStart, m));
+        }
+      }
+    }
+    setState(() {
+      _ayStartYear = nextStart;
+      _selectedNewMonths
+        ..clear()
+        ..addAll(remapped);
+    });
+  }
+
+  String _ymKey(int ayIndex) =>
+      _feeYmForAy(_ayStartYear, _feeAyMonths[ayIndex].month);
 
   Color _statusColor(String? status) => switch (status) {
         'PAID' => AppColors.success,
@@ -592,7 +1065,7 @@ class _RecordMultiMonthFeeSheetState
 
   Future<void> _submit() async {
     if (_selectedNewMonths.isEmpty) {
-      showAppSnack(context, 'Select at least one unpaid month.', isError: true);
+      showAppSnack(context, 'Select at least one month.', isError: true);
       return;
     }
     final amt = double.tryParse(_amountCtrl.text.trim()) ?? 0;
@@ -639,12 +1112,9 @@ class _RecordMultiMonthFeeSheetState
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppL10n(ref.watch(appLanguageProvider));
     final enteredAmt = double.tryParse(_amountCtrl.text.trim()) ?? 0;
     final newCount = _selectedNewMonths.length;
-    final paidInYear = [
-      for (int m = 1; m <= 12; m++)
-        if (_paidMonths.contains(_ymKey(m))) _ymKey(m),
-    ].length;
     final totalPreview =
         _amountMode == 'TOTAL' ? enteredAmt : (enteredAmt * newCount);
     final sortedNames =
@@ -666,14 +1136,14 @@ class _RecordMultiMonthFeeSheetState
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Text(
-                'Add Fee Entry',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: AppColors.primaryDark),
+              Text(
+                l10n.tr('add_fee'),
+                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: AppColors.primaryDark),
               ),
               const SizedBox(height: 10),
               DropdownButtonFormField<int>(
                 initialValue: _student.id,
-                decoration: const InputDecoration(labelText: 'Student Name'),
+                decoration: InputDecoration(labelText: l10n.tr('student_name')),
                 items: widget.students
                     .map((s) => DropdownMenuItem(
                           value: s.id,
@@ -699,10 +1169,10 @@ class _RecordMultiMonthFeeSheetState
                   Expanded(
                     child: DropdownButtonFormField<String>(
                       initialValue: _kind,
-                      decoration: const InputDecoration(labelText: 'Entry Type'),
-                      items: const [
-                        DropdownMenuItem(value: 'PAYMENT', child: Text('Fee Payment')),
-                        DropdownMenuItem(value: 'REFUND', child: Text('Refund')),
+                      decoration: InputDecoration(labelText: l10n.tr('entry_type')),
+                      items: [
+                        DropdownMenuItem(value: 'PAYMENT', child: Text(l10n.tr('student_fee'))),
+                        DropdownMenuItem(value: 'REFUND', child: Text(l10n.tr('fee_refund'))),
                       ],
                       onChanged: (v) => setState(() => _kind = v ?? 'PAYMENT'),
                     ),
@@ -711,12 +1181,12 @@ class _RecordMultiMonthFeeSheetState
                   Expanded(
                     child: DropdownButtonFormField<String>(
                       initialValue: _mode,
-                      decoration: const InputDecoration(labelText: 'Mode'),
-                      items: const [
-                        DropdownMenuItem(value: 'CASH', child: Text('Cash')),
-                        DropdownMenuItem(value: 'UPI', child: Text('UPI')),
-                        DropdownMenuItem(value: 'BANK_TRANSFER', child: Text('Bank')),
-                        DropdownMenuItem(value: 'CHEQUE', child: Text('Cheque')),
+                      decoration: InputDecoration(labelText: l10n.tr('mode_label')),
+                      items: [
+                        DropdownMenuItem(value: 'CASH', child: Text(l10n.tr('mode_cash'))),
+                        DropdownMenuItem(value: 'UPI', child: Text(l10n.tr('mode_upi'))),
+                        DropdownMenuItem(value: 'BANK_TRANSFER', child: Text(l10n.tr('mode_bank_transfer'))),
+                        DropdownMenuItem(value: 'CHEQUE', child: Text(l10n.tr('mode_cheque'))),
                       ],
                       onChanged: (v) => setState(() => _mode = v ?? 'CASH'),
                     ),
@@ -726,9 +1196,9 @@ class _RecordMultiMonthFeeSheetState
               const SizedBox(height: 12),
               Row(
                 children: [
-                  const Text(
-                    'Select Month(s)',
-                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14, color: AppColors.primaryDark),
+                  Text(
+                    l10n.tr('ay_and_months'),
+                    style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5, color: AppColors.primaryDark),
                   ),
                   if (_loadingDues) ...[
                     const SizedBox(width: 8),
@@ -738,13 +1208,13 @@ class _RecordMultiMonthFeeSheetState
                   IconButton(
                     visualDensity: VisualDensity.compact,
                     icon: const Icon(Icons.chevron_left),
-                    onPressed: () => setState(() => _year--),
+                    onPressed: () => _changeAcademicYear(-1),
                   ),
-                  Text('$_year', style: const TextStyle(fontWeight: FontWeight.w800)),
+                  Text('AY ${_feeAyLabel(_ayStartYear)}', style: const TextStyle(fontWeight: FontWeight.w800)),
                   IconButton(
                     visualDensity: VisualDensity.compact,
                     icon: const Icon(Icons.chevron_right),
-                    onPressed: () => setState(() => _year++),
+                    onPressed: () => _changeAcademicYear(1),
                   ),
                 ],
               ),
@@ -752,24 +1222,24 @@ class _RecordMultiMonthFeeSheetState
                 spacing: 6,
                 children: [
                   ActionChip(
-                    label: const Text('All Unpaid', style: TextStyle(fontSize: 11.5)),
+                    label: Text(l10n.tr('all_unpaid'), style: const TextStyle(fontSize: 11.5)),
                     onPressed: () => setState(() {
-                      for (int m = 1; m <= 12; m++) {
-                        final k = _ymKey(m);
-                        if (!_paidMonths.contains(k) && _dueStatusByYm[k] != 'WAIVED') {
+                      for (int i = 0; i < _feeAyMonths.length; i++) {
+                        final k = _ymKey(i);
+                        if (_dueStatusByYm[k] != 'PAID' && _dueStatusByYm[k] != 'WAIVED') {
                           _selectedNewMonths.add(k);
                         }
                       }
                     }),
                   ),
                   ActionChip(
-                    label: const Text('Clear New', style: TextStyle(fontSize: 11.5)),
+                    label: Text(l10n.tr('clear'), style: const TextStyle(fontSize: 11.5)),
                     onPressed: () => setState(() => _selectedNewMonths.clear()),
                   ),
                 ],
               ),
               const SizedBox(height: 6),
-              // 2-column Checkbox grid — PAID months stay CHECKED & LOCKED!
+              // 2-column Checkbox grid — Academic Year scoped (Apr–Mar), freely selectable!
               Container(
                 decoration: BoxDecoration(
                   color: AppColors.canvas,
@@ -780,33 +1250,36 @@ class _RecordMultiMonthFeeSheetState
                 child: GridView.builder(
                   shrinkWrap: true,
                   physics: const NeverScrollableScrollPhysics(),
-                  itemCount: 12,
+                  itemCount: _feeAyMonths.length,
                   gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                     crossAxisCount: 2,
-                    childAspectRatio: 3.05,
+                    childAspectRatio: 2.9,
                     crossAxisSpacing: 2,
                     mainAxisSpacing: 2,
                   ),
                   itemBuilder: (_, idx) {
-                    final mNum = idx + 1;
-                    final ym = _ymKey(mNum);
-                    final isPaid = _paidMonths.contains(ym);
-                    final checked = isPaid || _selectedNewMonths.contains(ym);
+                    final m = _feeAyMonths[idx];
+                    final ym = _ymKey(idx);
+                    final calYear = m.month >= 4 ? _ayStartYear : _ayStartYear + 1;
                     final status = _dueStatusByYm[ym];
+                    final isPaid = status == 'PAID';
+                    final checked = _selectedNewMonths.contains(ym);
                     return InkWell(
                       borderRadius: BorderRadius.circular(8),
-                      onTap: isPaid
-                          ? null
-                          : () => setState(() {
-                                if (_selectedNewMonths.contains(ym)) {
-                                  _selectedNewMonths.remove(ym);
-                                } else {
-                                  _selectedNewMonths.add(ym);
-                                }
-                              }),
+                      onTap: () => setState(() {
+                        if (checked) {
+                          _selectedNewMonths.remove(ym);
+                        } else {
+                          _selectedNewMonths.add(ym);
+                        }
+                      }),
                       child: Container(
                         decoration: BoxDecoration(
-                          color: isPaid ? AppColors.successBg.withValues(alpha: 0.6) : Colors.transparent,
+                          color: checked
+                              ? AppColors.primary.withValues(alpha: 0.08)
+                              : (isPaid
+                                  ? AppColors.successBg.withValues(alpha: 0.45)
+                                  : Colors.transparent),
                           borderRadius: BorderRadius.circular(8),
                         ),
                         child: Row(
@@ -815,22 +1288,19 @@ class _RecordMultiMonthFeeSheetState
                               value: checked,
                               visualDensity: VisualDensity.compact,
                               fillColor: WidgetStateProperty.resolveWith((states) {
-                                if (isPaid) return AppColors.success;
                                 if (states.contains(WidgetState.selected)) {
                                   return AppColors.primary;
                                 }
                                 return null;
                               }),
                               checkColor: Colors.white,
-                              onChanged: isPaid
-                                  ? null // Permanently locked checked for paid months!
-                                  : (v) => setState(() {
-                                        if (v == true) {
-                                          _selectedNewMonths.add(ym);
-                                        } else {
-                                          _selectedNewMonths.remove(ym);
-                                        }
-                                      }),
+                              onChanged: (v) => setState(() {
+                                if (v == true) {
+                                  _selectedNewMonths.add(ym);
+                                } else {
+                                  _selectedNewMonths.remove(ym);
+                                }
+                              }),
                             ),
                             Expanded(
                               child: Column(
@@ -838,31 +1308,22 @@ class _RecordMultiMonthFeeSheetState
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    _monthNames[idx],
+                                    '${m.name} $calYear',
                                     style: TextStyle(
-                                      fontSize: 12.5,
+                                      fontSize: 12,
                                       fontWeight: checked ? FontWeight.w800 : FontWeight.w600,
                                       color: isPaid ? AppColors.success : AppColors.textPrimary,
                                     ),
                                     overflow: TextOverflow.ellipsis,
                                   ),
                                   if (status != null)
-                                    Row(
-                                      children: [
-                                        if (isPaid)
-                                          const Padding(
-                                            padding: EdgeInsets.only(right: 2),
-                                            child: Icon(Icons.lock, size: 9, color: AppColors.success),
-                                          ),
-                                        Text(
-                                          isPaid ? 'PAID (LOCKED)' : status,
-                                          style: TextStyle(
-                                            fontSize: 9,
-                                            fontWeight: FontWeight.w800,
-                                            color: _statusColor(status),
-                                          ),
-                                        ),
-                                      ],
+                                    Text(
+                                      status,
+                                      style: TextStyle(
+                                        fontSize: 9,
+                                        fontWeight: FontWeight.w800,
+                                        color: _statusColor(status),
+                                      ),
                                     ),
                                 ],
                               ),
@@ -912,17 +1373,9 @@ class _RecordMultiMonthFeeSheetState
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      '$newCount new month(s) selected · Total: ${Formatters.money(totalPreview)}',
+                      '$newCount month(s) selected · Total: ${Formatters.money(totalPreview)}',
                       style: const TextStyle(fontWeight: FontWeight.w800, color: AppColors.primaryDark),
                     ),
-                    if (paidInYear > 0)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 2),
-                        child: Text(
-                          '$paidInYear month(s) already paid in $_year (kept checked & locked)',
-                          style: const TextStyle(fontSize: 11, color: AppColors.success, fontWeight: FontWeight.w600),
-                        ),
-                      ),
                     if (newCount > 0)
                       Padding(
                         padding: const EdgeInsets.only(top: 2),
@@ -1176,6 +1629,409 @@ class _FeeDetailsViewSheet extends ConsumerWidget {
               ],
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AddOtherIncomeSheet extends ConsumerStatefulWidget {
+  final String idempotencyKey;
+  const _AddOtherIncomeSheet({required this.idempotencyKey});
+
+  @override
+  ConsumerState<_AddOtherIncomeSheet> createState() =>
+      _AddOtherIncomeSheetState();
+}
+
+class _AddOtherIncomeSheetState extends ConsumerState<_AddOtherIncomeSheet> {
+  final _formKey = GlobalKey<FormState>();
+  final _descCtrl = TextEditingController();
+  final _amountCtrl = TextEditingController();
+  final _dateCtrl = TextEditingController(text: Formatters.ymd(DateTime.now()));
+  final _vehicleCtrl = TextEditingController();
+  final _kmsCtrl = TextEditingController();
+  final _driverCtrl = TextEditingController();
+  final _partyCtrl = TextEditingController();
+  final _refCtrl = TextEditingController();
+  final _notesCtrl = TextEditingController();
+  String _mode = 'CASH';
+  bool _saving = false;
+
+  @override
+  void dispose() {
+    _descCtrl.dispose();
+    _amountCtrl.dispose();
+    _dateCtrl.dispose();
+    _vehicleCtrl.dispose();
+    _kmsCtrl.dispose();
+    _driverCtrl.dispose();
+    _partyCtrl.dispose();
+    _refCtrl.dispose();
+    _notesCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pickDate() async {
+    final now = DateTime.now();
+    final current = DateTime.tryParse(_dateCtrl.text.trim()) ?? now;
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: current,
+      firstDate: DateTime(2020),
+      lastDate: DateTime(now.year + 2),
+    );
+    if (picked != null && mounted) {
+      setState(() => _dateCtrl.text = Formatters.ymd(picked));
+    }
+  }
+
+  Future<void> _save() async {
+    if (_saving) return;
+    if (!_formKey.currentState!.validate()) return;
+    final amount = double.tryParse(_amountCtrl.text.trim()) ?? 0;
+    final kmsText = _kmsCtrl.text.trim();
+    final kms = kmsText.isNotEmpty ? double.tryParse(kmsText) : null;
+
+    setState(() => _saving = true);
+    try {
+      final res = await ref.read(apiClientProvider).post(
+        '/admin/other-income',
+        idempotencyKey: widget.idempotencyKey,
+        data: {
+          'trip_description': _descCtrl.text.trim(),
+          'amount': amount,
+          'income_date': _dateCtrl.text.trim(),
+          'payment_mode': _mode,
+          if (_vehicleCtrl.text.trim().isNotEmpty)
+            'vehicle_number': _vehicleCtrl.text.trim(),
+          'trip_kms': ?kms,
+          if (_driverCtrl.text.trim().isNotEmpty)
+            'driver_name': _driverCtrl.text.trim(),
+          if (_partyCtrl.text.trim().isNotEmpty)
+            'party_name': _partyCtrl.text.trim(),
+          if (_refCtrl.text.trim().isNotEmpty)
+            'reference_no': _refCtrl.text.trim(),
+          if (_notesCtrl.text.trim().isNotEmpty)
+            'notes': _notesCtrl.text.trim(),
+        },
+      ) as Map<String, dynamic>;
+      final item = OtherIncomeItem.fromJson(res['item'] as Map<String, dynamic>);
+      if (mounted) Navigator.pop(context, item);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _saving = false);
+        showAppSnack(context, e.toString(), isError: true);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppL10n(ref.watch(appLanguageProvider));
+    return PopScope(
+      canPop: !_saving,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          18,
+          14,
+          18,
+          MediaQuery.of(context).viewInsets.bottom + 18,
+        ),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(context).size.height * 0.9,
+          ),
+          child: SingleChildScrollView(
+            child: Form(
+              key: _formKey,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          l10n.tr('add_trip_income'),
+                          style: const TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.w800,
+                            color: AppColors.primaryDark,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Close',
+                        icon: const Icon(Icons.close),
+                        onPressed: _saving ? null : () => Navigator.pop(context),
+                      ),
+                    ],
+                  ),
+                  const Text(
+                    'Trip description and income amount are required. All other fields are optional.',
+                    style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    controller: _descCtrl,
+                    enabled: !_saving,
+                    maxLines: 2,
+                    decoration: InputDecoration(
+                      labelText: l10n.tr('trip_description_req'),
+                      hintText: 'e.g. Marriage Charter — Surat to Vadodara',
+                    ),
+                    validator: (v) => (v == null || v.trim().length < 2)
+                        ? l10n.tr('required_field')
+                        : null,
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextFormField(
+                          controller: _amountCtrl,
+                          enabled: !_saving,
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          decoration: InputDecoration(
+                            labelText: l10n.tr('income_amount_req'),
+                            hintText: 'e.g. 5000',
+                          ),
+                          validator: (v) {
+                            final n = double.tryParse((v ?? '').trim());
+                            if (n == null || n <= 0) {
+                              return l10n.tr('required_field');
+                            }
+                            return null;
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: TextFormField(
+                          controller: _dateCtrl,
+                          enabled: !_saving,
+                          readOnly: true,
+                          onTap: _saving ? null : _pickDate,
+                          decoration: InputDecoration(
+                            labelText: l10n.tr('trip_date'),
+                            suffixIcon: const Icon(Icons.calendar_today, size: 17),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<String>(
+                    initialValue: _mode,
+                    decoration: InputDecoration(labelText: l10n.tr('payment_mode')),
+                    items: [
+                      DropdownMenuItem(value: 'CASH', child: Text(l10n.tr('mode_cash'))),
+                      DropdownMenuItem(value: 'UPI', child: Text(l10n.tr('mode_upi'))),
+                      DropdownMenuItem(value: 'BANK_TRANSFER', child: Text(l10n.tr('mode_bank_transfer'))),
+                      DropdownMenuItem(value: 'CHEQUE', child: Text(l10n.tr('mode_cheque'))),
+                    ],
+                    onChanged: _saving
+                        ? null
+                        : (v) => setState(() => _mode = v ?? 'CASH'),
+                  ),
+                  const SizedBox(height: 14),
+                  Text(
+                    l10n.tr('other_income'),
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.primary,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextFormField(
+                          controller: _vehicleCtrl,
+                          enabled: !_saving,
+                          decoration: InputDecoration(
+                            labelText: l10n.tr('vehicle_number'),
+                            hintText: 'GJ-05-XX-1234',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: TextFormField(
+                          controller: _kmsCtrl,
+                          enabled: !_saving,
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          decoration: InputDecoration(
+                            labelText: l10n.tr('trip_kms'),
+                            hintText: 'e.g. 120',
+                          ),
+                          validator: (v) {
+                            final t = (v ?? '').trim();
+                            if (t.isEmpty) return null;
+                            final n = double.tryParse(t);
+                            if (n == null || n < 0) return l10n.tr('required_field');
+                            return null;
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextFormField(
+                          controller: _driverCtrl,
+                          enabled: !_saving,
+                          decoration: InputDecoration(
+                            labelText: l10n.tr('driver_name'),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: TextFormField(
+                          controller: _partyCtrl,
+                          enabled: !_saving,
+                          decoration: InputDecoration(
+                            labelText: l10n.tr('party_client_name'),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  TextFormField(
+                    controller: _refCtrl,
+                    enabled: !_saving,
+                    decoration: InputDecoration(
+                      labelText: l10n.tr('reference_utr'),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextFormField(
+                    controller: _notesCtrl,
+                    enabled: !_saving,
+                    maxLines: 2,
+                    decoration: InputDecoration(
+                      labelText: l10n.tr('notes'),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  ElevatedButton.icon(
+                    onPressed: _saving ? null : _save,
+                    icon: _saving
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : const Icon(Icons.check_circle_outline),
+                    label: Text(_saving ? 'Saving...' : 'Save Other Income'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _OtherIncomeDetailSheet extends StatelessWidget {
+  final OtherIncomeItem item;
+  final VoidCallback? onVoid;
+
+  const _OtherIncomeDetailSheet({required this.item, this.onVoid});
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 18, 18, 20),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    item.tripDescription,
+                    style: const TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w800,
+                      color: AppColors.primaryDark,
+                    ),
+                  ),
+                ),
+                StatusChip.forStatus(item.status),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              Formatters.money(item.amount),
+              style: TextStyle(
+                fontSize: 22,
+                fontWeight: FontWeight.w800,
+                color: item.status == 'VOIDED'
+                    ? AppColors.textSecondary
+                    : AppColors.success,
+              ),
+            ),
+            const Divider(height: 20),
+            InfoRow(label: 'Date', value: Formatters.date(item.incomeDate)),
+            InfoRow(label: 'Payment Mode', value: item.paymentMode),
+            if (item.vehicleNumber?.isNotEmpty ?? false)
+              InfoRow(label: 'Vehicle No.', value: item.vehicleNumber!),
+            if (item.tripKms != null)
+              InfoRow(
+                label: 'Trip Kms',
+                value: '${item.tripKms!.toStringAsFixed(item.tripKms! % 1 == 0 ? 0 : 1)} km',
+              ),
+            if (item.driverName?.isNotEmpty ?? false)
+              InfoRow(label: 'Driver Name', value: item.driverName!),
+            if (item.partyName?.isNotEmpty ?? false)
+              InfoRow(label: 'Party / Client', value: item.partyName!),
+            if (item.referenceNo?.isNotEmpty ?? false)
+              InfoRow(label: 'Reference No.', value: item.referenceNo!),
+            if (item.notes?.isNotEmpty ?? false)
+              InfoRow(label: 'Notes', value: item.notes!),
+            if (item.voidReason?.isNotEmpty ?? false)
+              InfoRow(label: 'Void Reason', value: item.voidReason!),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                if (onVoid != null) ...[
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: AppColors.danger,
+                      side: const BorderSide(color: AppColors.danger),
+                    ),
+                    onPressed: () {
+                      Navigator.pop(context);
+                      onVoid!();
+                    },
+                    icon: const Icon(Icons.cancel_outlined, size: 17),
+                    label: const Text('Void'),
+                  ),
+                  const SizedBox(width: 10),
+                ],
+                Expanded(
+                  child: ElevatedButton(
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text('Done'),
+                  ),
+                ),
+              ],
+            ),
+          ],
         ),
       ),
     );
